@@ -83,10 +83,13 @@ export class EdgeLauncher extends BrowserLauncher<IEdgeLaunchConfiguration> {
    * we don't want to.
    * @override
    */
-  protected getFilterForTarget(params: IEdgeLaunchConfiguration) {
+  protected async getFilterForTarget(
+    params: IEdgeLaunchConfiguration,
+    extensionId?: string,
+  ) {
     return params.useWebView && params.urlFilter
       ? requirePageTarget(createTargetFilterForConfig(params))
-      : super.getFilterForTarget(params);
+      : super.getFilterForTarget(params, extensionId);
   }
 
   /**

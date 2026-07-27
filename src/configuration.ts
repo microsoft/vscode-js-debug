@@ -585,6 +585,14 @@ export interface INodeAttachConfiguration extends INodeBaseConfiguration {
 }
 
 export interface IChromiumLaunchConfiguration extends IChromiumBaseConfiguration {
+  /**
+   * Path to the root directory of an unpacked browser extension to debug.
+   * When set, the debugger attaches to the extension's background service
+   * worker or page rather than a web page. Content scripts and other pages are
+   * not debugged in this mode.
+   */
+  extensionPath: string | null;
+
   request: 'launch';
 
   /**
@@ -687,6 +695,14 @@ export interface IChromeLaunchConfiguration extends IChromiumLaunchConfiguration
 }
 
 export interface IChromiumAttachConfiguration extends IChromiumBaseConfiguration {
+  /**
+   * Path to the root directory of an unpacked browser extension to debug.
+   * When set, the debugger attaches to the extension's background service
+   * worker or page rather than a web page. Content scripts and other pages are
+   * not debugged in this mode.
+   */
+  extensionPath: string | null;
+
   request: 'attach';
 
   /**
@@ -975,6 +991,7 @@ export const chromeAttachConfigDefaults: IChromeAttachConfiguration = {
   request: 'attach',
   address: 'localhost',
   port: 0,
+  extensionPath: null,
   disableNetworkCache: true,
   pathMapping: {},
   url: null,
@@ -1012,6 +1029,7 @@ export const chromeLaunchConfigDefaults: IChromeLaunchConfiguration = {
   profileStartup: false,
   cleanUp: 'wholeBrowser',
   killBehavior: KillBehavior.Forceful,
+  extensionPath: null,
 };
 
 export const edgeLaunchConfigDefaults: IEdgeLaunchConfiguration = {

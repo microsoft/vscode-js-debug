@@ -14,6 +14,37 @@ const debugPortArg = '--remote-debugging-port';
 const debugPipeArg = '--remote-debugging-pipe';
 
 /**
+ * Adds values to a comma-separated list switch such as `--load-extension` or
+ * `--disable-features`. The browser only honors the last occurrence of such a
+ * switch, so any occurrences already in `args` are merged into one rather than
+ * shadowed by a second.
+ */
+export const mergeListSwitch = (
+  args: ReadonlyArray<string>,
+  name: string,
+  values: ReadonlyArray<string>,
+): string[] => {
+  const prefix = `${name}=`;
+  const merged: string[] = [];
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (arg.startsWith(prefix)) {
+      merged.push(...arg.slice(prefix.length).split(',').filter(Boolean));
+    } else {
+      rest.push(arg);
+    }
+  }
+
+  for (const value of values) {
+    if (!merged.includes(value)) {
+      merged.push(value);
+    }
+  }
+
+  return [...rest, prefix + merged.join(',')];
+};
+
+/**
  * Type used for managing the list of arguments passed to the browser.
  */
 export class BrowserArgs extends ProcessArgs {

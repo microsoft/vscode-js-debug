@@ -29,8 +29,16 @@ import { ProtocolError } from '../../dap/protocolError';
 import { FS, FsPromises, IInitializeParams, StoragePath } from '../../ioc-extras';
 import { ITelemetryReporter } from '../../telemetry/telemetryReporter';
 import { ILaunchContext, ILauncher, ILaunchResult, IStopMetadata, ITarget } from '../targets';
+import { mergeListSwitch } from './browserArgs';
+import { BrowserSourcePathResolver } from './browserPathResolver';
 import { BrowserTargetManager } from './browserTargetManager';
 import { BrowserTarget, BrowserTargetType } from './browserTargets';
+import {
+  createExtensionTargetFilter,
+  extensionProfileDirName,
+  resolveExpectedExtensionId,
+  resolveExtensionPath,
+} from './extensionId';
 import * as launcher from './launcher';
 
 export interface IDapInitializeParamsWithExtensions extends Dap.InitializeParams {
@@ -88,6 +96,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       cleanUp,
       launchUnelevated: launchUnelevated,
       killBehavior,
+      extensionPath,
     }: T,
     dap: Dap.Api,
     cancellationToken: CancellationToken,
@@ -101,6 +110,15 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     let resolvedDataDir: string | undefined;
     if (typeof userDataDir === 'string') {
       resolvedDataDir = path.resolve(userDataDir);
+    } else if (userDataDir && extensionPath) {
+      // Extension debugging gets a profile of its own rather than the shared
+      // `.profile`: concurrent sessions and different browser builds sharing
+      // one profile corrupt its storage. See extensionProfileDirName for why
+      // the name must stay short.
+      const expected = await resolveExpectedExtensionId(extensionPath, this.fs);
+      resolvedDataDir = path.resolve(
+        path.join(this.storagePath, extensionProfileDirName(extensionPath, expected?.id)),
+      );
     } else if (userDataDir) {
       resolvedDataDir = path.resolve(
         path.join(
@@ -115,6 +133,22 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     if (resolvedDataDir) {
       fs.mkdirSync(resolvedDataDir, { recursive: true });
       resolvedDataDir = fs.realpathSync(resolvedDataDir);
+    }
+
+    let effectiveRuntimeArgs = runtimeArgs || [];
+    if (extensionPath) {
+      effectiveRuntimeArgs = this.usesPipeConnection(port, inspectUri)
+        // Loaded with Extensions.loadUnpacked once connected (see launchCdp),
+        // which branded Chrome 137+ still allows and which reports the ID
+        // the browser actually assigned. The method requires this switch.
+        ? [...effectiveRuntimeArgs, '--enable-unsafe-extension-debugging']
+        // Without the pipe, fall back to the command-line switch, which
+        // branded Chrome 137+ ignores unless re-enabled.
+        : mergeListSwitch(
+          mergeListSwitch(effectiveRuntimeArgs, '--load-extension', [extensionPath]),
+          '--disable-features',
+          ['DisableLoadExtensionCommandLineSwitch'],
+        );
     }
 
     return await launcher.launch(
@@ -132,7 +166,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
         hasUserNavigation: !!(url || file),
         cwd: cwd || webRoot || undefined,
         env: EnvironmentVars.merge(EnvironmentVars.processEnv(), env),
-        args: runtimeArgs || [],
+        args: effectiveRuntimeArgs,
         userDataDir: resolvedDataDir,
         connection: port || (inspectUri ? 0 : 'pipe'), // We don't default to pipe if we are using an inspectUri
         launchUnelevated: launchUnelevated,
@@ -146,8 +180,60 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     );
   }
 
-  protected getFilterForTarget(params: T) {
+  /** Whether the browser will be launched with a pipe CDP transport. */
+  private usesPipeConnection(port: number | undefined, inspectUri: string | null | undefined) {
+    return !port && !inspectUri;
+  }
+
+  protected async getFilterForTarget(params: T, extensionId?: string) {
+    if (extensionId) {
+      return createExtensionTargetFilter(extensionId);
+    }
     return requirePageTarget(createTargetFilterForConfig(params, ['about:blank']));
+  }
+
+  /**
+   * Loads the extension under debug, returning its ID. Over the pipe we load
+   * it ourselves with Extensions.loadUnpacked, which reports the ID the
+   * browser assigned. Otherwise it was loaded with --load-extension and the ID
+   * is computed, from the manifest `key` or else from the very path string we
+   * passed, which Chrome hashes the same way.
+   */
+  private async loadExtension(
+    params: T,
+    extensionPath: string,
+    cdp: CdpConnection,
+  ): Promise<string> {
+    if (this.usesPipeConnection(params.port, params.inspectUri)) {
+      const loaded = await cdp.rootSession().Extensions.loadUnpacked({ path: extensionPath });
+      if (!loaded) {
+        throw new ProtocolError(
+          browserLaunchFailed(
+            new Error(
+              l10n.t(
+                'Could not load the extension from {0}. Check that the folder contains a valid manifest.json, and that the browser supports loading extensions over the Chrome DevTools Protocol.',
+                extensionPath,
+              ),
+            ),
+          ),
+        );
+      }
+
+      return loaded.id;
+    }
+
+    const expected = await resolveExpectedExtensionId(extensionPath, this.fs);
+    if (!expected) {
+      throw new ProtocolError(
+        browserLaunchFailed(
+          new Error(
+            l10n.t('Could not read the manifest.json of the extension in {0}', extensionPath),
+          ),
+        ),
+      );
+    }
+
+    return expected.id;
   }
 
   /**
@@ -281,17 +367,39 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       this._onTargetListChangedEmitter.fire();
     });
 
+    const extensionId = params.extensionPath
+      ? await this.loadExtension(params, params.extensionPath, cdp)
+      : undefined;
+
     // Note: assuming first page is our main target breaks multiple debugging sessions
     // sharing the browser instance. This can be fixed.
-    const filter = this.getFilterForTarget(params);
+    const filter = await this.getFilterForTarget(params, extensionId);
+    const waitForTarget = this._targetManager.waitForMainTarget(filter);
+
+    // An idle extension service worker has no target to attach to, so ask the
+    // browser to start it. Done after waitForMainTarget has subscribed so we
+    // don't miss the target it creates.
+    if (extensionId) {
+      await this._targetManager.wakeExtensionServiceWorker(extensionId);
+    }
+
     const mainTarget = await timeoutPromise(
-      this._targetManager.waitForMainTarget(filter),
+      waitForTarget,
       ctx.cancellationToken,
       'Could not attach to main target',
     );
 
     if (!mainTarget) {
       throw new ProtocolError(targetPageNotFound());
+    }
+
+    // Pin the ID of the extension we attached to, so source resolution only
+    // accepts that exact extension and not any other chrome-extension://
+    // origin the browser may have loaded.
+    if (extensionId) {
+      if (this.pathResolver instanceof BrowserSourcePathResolver) {
+        this.pathResolver.pinExtensionId(extensionId);
+      }
     }
 
     return mainTarget;
@@ -342,7 +450,10 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       return { blockSessionTermination: false };
     }
 
-    await this.doLaunch(resolved, context);
+    await this.doLaunch(
+      { ...resolved, extensionPath: resolveExtensionPath(resolved) ?? null },
+      context,
+    );
     return { blockSessionTermination: true };
   }
 

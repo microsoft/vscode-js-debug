@@ -7,12 +7,14 @@ import Cdp from '../../cdp/api';
 import CdpConnection from '../../cdp/connection';
 import { EventEmitter, IDisposable } from '../../common/events';
 import { ILogger, LogTag } from '../../common/logging';
+import { delay } from '../../common/promiseUtil';
 import { ISourcePathResolver } from '../../common/sourcePathResolver';
 import { AnyChromiumConfiguration } from '../../configuration';
 import { IBrowserVersionMetrics } from '../../telemetry/classification';
 import { ITelemetryReporter } from '../../telemetry/telemetryReporter';
 import { ITargetOrigin } from '../targetOrigin';
 import { BrowserTarget, BrowserTargetType, domDebuggerTypes, jsTypes } from './browserTargets';
+import { isExtensionServiceWorker } from './extensionId';
 import { FrameModel } from './frames';
 import { ServiceWorkerModel } from './serviceWorkers';
 import { IBrowserProcess } from './spawn/browserProcess';
@@ -23,7 +25,7 @@ export class BrowserTargetManager implements IDisposable {
   protected readonly _browser: Cdp.Api;
   private readonly _detachedTargets = new Set();
   readonly frameModel = new FrameModel();
-  readonly serviceWorkerModel = new ServiceWorkerModel(this.frameModel);
+  readonly serviceWorkerModel = new ServiceWorkerModel(this.frameModel, this.logger);
   private _lifecycleQueue = Promise.resolve();
   _sourcePathResolver: ISourcePathResolver;
   _targetOrigin: ITargetOrigin;
@@ -116,6 +118,126 @@ export class BrowserTargetManager implements IDisposable {
       }
 
       this.process = undefined;
+    }
+  }
+
+  /**
+   * Wakes the service worker of the given extension so that it exposes a CDP
+   * target we can attach to.
+   *
+   * MV3 extension service workers are torn down when idle, and a stopped
+   * worker has no target at all — so there is nothing for
+   * {@link waitForMainTarget} to match until something causes it to start.
+   * `ServiceWorker.startWorker` starts it on demand. The domain is not
+   * available on the browser session, so this borrows a page target's session.
+   *
+   * Best-effort: failures are logged and ignored, since the worker may also
+   * start on its own.
+   */
+  public async wakeExtensionServiceWorker(extensionId: string): Promise<void> {
+    const scopeURL = `chrome-extension://${extensionId}/`;
+    const targets = await this._browser.Target.getTargets({});
+    const page = targets?.targetInfos.find(t => t.type === BrowserTargetType.Page);
+    if (!page) {
+      this.logger.info(
+        LogTag.RuntimeTarget,
+        'No page target available to start the extension service worker from',
+        { scopeURL },
+      );
+      return;
+    }
+
+    const attached = await this._browser.Target.attachToTarget({
+      targetId: page.targetId,
+      flatten: true,
+    });
+    if (!attached) {
+      return;
+    }
+
+    const session = this._connection.createSession(attached.sessionId);
+    try {
+      await session.ServiceWorker.enable({});
+      await session.ServiceWorker.startWorker({ scopeURL });
+      this.logger.verbose(LogTag.RuntimeTarget, 'Requested extension service worker start', {
+        scopeURL,
+      });
+    } catch (e) {
+      this.logger.info(LogTag.RuntimeTarget, 'Could not start extension service worker', {
+        scopeURL,
+        error: e,
+      });
+    } finally {
+      this._connection.disposeSession(attached.sessionId);
+      await this._browser.Target.detachFromTarget({ sessionId: attached.sessionId });
+    }
+  }
+
+  /**
+   * Lists the script URLs of the extension service workers registered in the
+   * browser, including stopped ones, which have no target. Like
+   * {@link wakeExtensionServiceWorker} this borrows a page target's session.
+   */
+  public async getExtensionWorkerScripts(): Promise<string[]> {
+    const targets = await this._browser.Target.getTargets({});
+    const page = targets?.targetInfos.find(t => t.type === BrowserTargetType.Page);
+    if (!page) {
+      return [];
+    }
+
+    const attached = await this._browser.Target.attachToTarget({
+      targetId: page.targetId,
+      flatten: true,
+    });
+    if (!attached) {
+      return [];
+    }
+
+    const scripts = new Set<string>();
+    const session = this._connection.createSession(attached.sessionId);
+    const listener = session.ServiceWorker.on('workerVersionUpdated', ({ versions }) => {
+      for (const { scriptURL } of versions) {
+        if (scriptURL.startsWith('chrome-extension://')) {
+          scripts.add(scriptURL);
+        }
+      }
+    });
+    try {
+      // enabling reports every registration's versions as events
+      await session.ServiceWorker.enable({});
+      await delay(200);
+    } finally {
+      listener.dispose();
+      this._connection.disposeSession(attached.sessionId);
+      await this._browser.Target.detachFromTarget({ sessionId: attached.sessionId });
+    }
+
+    return [...scripts];
+  }
+
+  /**
+   * Reads the manifest of the extension that a running service worker or page
+   * target belongs to, as the browser loaded it. Briefly attaches to the target
+   * to evaluate `chrome.runtime.getManifest()`; undefined if that fails.
+   */
+  public async getExtensionManifest(
+    targetId: Cdp.Target.TargetID,
+  ): Promise<{ name?: unknown; version?: unknown } | undefined> {
+    const attached = await this._browser.Target.attachToTarget({ targetId, flatten: true });
+    if (!attached) {
+      return undefined;
+    }
+
+    const session = this._connection.createSession(attached.sessionId);
+    try {
+      const result = await session.Runtime.evaluate({
+        expression: 'chrome.runtime.getManifest()',
+        returnByValue: true,
+      });
+      return result?.exceptionDetails ? undefined : result?.result.value;
+    } finally {
+      this._connection.disposeSession(attached.sessionId);
+      await this._browser.Target.detachFromTarget({ sessionId: attached.sessionId });
     }
   }
 
@@ -245,6 +367,17 @@ export class BrowserTargetManager implements IDisposable {
         this._detachedFromTarget(event.sessionId, false);
       }
     });
+    if (isExtensionServiceWorker(targetInfo)) {
+      cdp.Inspector.on('targetCrashed', () => {
+        // An extension's service worker torn down by an extension reload is
+        // reported only as a crash on its own session -- Chrome sends no
+        // detachedFromTarget or targetDestroyed for it. Release it, or the dead
+        // target stays in the list forever. A restarted worker is a new
+        // target, so there is nothing to recover on this session. Website
+        // workers and crashed pages keep their existing behavior.
+        this._detachedFromTarget(sessionId, true);
+      });
+    }
 
     cdp.Target.setAutoAttach({ autoAttach: true, waitForDebuggerOnStart, flatten: true });
 
@@ -334,7 +467,14 @@ export class BrowserTargetManager implements IDisposable {
       await this._browser.Target.detachFromTarget({ sessionId });
     }
 
-    if (!this._targets.size && this.launchParams.request === 'launch') {
+    // When debugging an extension, an empty target list is a normal state --
+    // the worker is torn down whenever it goes idle or the extension reloads,
+    // and a popup closes on any focus loss -- so keep the browser and session
+    // alive; new targets attach as they appear.
+    const emptyIsTransient = 'extensionPath' in this.launchParams
+      && this.launchParams.extensionPath;
+
+    if (!this._targets.size && this.launchParams.request === 'launch' && !emptyIsTransient) {
       try {
         if (this.launchParams.cleanUp === 'wholeBrowser') {
           await this._browser.Browser.close({});
