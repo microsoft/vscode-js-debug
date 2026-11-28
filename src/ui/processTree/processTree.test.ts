@@ -31,6 +31,8 @@ describe('process tree', () => {
       { input: 'node --inspect-brk=0.0.0.0:1234', address: '0.0.0.0', port: 1234 },
       { input: 'node --inspect-brk=[::1]:1234', address: '[::1]', port: 1234 },
 
+      { input: 'node --inspect-wait=0.0.0.0:1234', address: '0.0.0.0', port: 1234 },
+
       {
         input: 'node --inspect-brk=0.0.0.0:1234 --inspect-port=3456',
         address: '0.0.0.0',
