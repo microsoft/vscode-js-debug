@@ -240,8 +240,8 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     // Make "index" paths optional since some servers, like vercel's serve,
     // allow omitting them.
     let endRegexEscape = url.length;
-    if (url.endsWith(Suffix.Index)) {
-      endRegexEscape = url.length - Suffix.Index.length - 1;
+    if (url === Suffix.Index || url.endsWith('/' + Suffix.Index)) {
+      endRegexEscape = Math.max(0, url.length - Suffix.Index.length - 1);
       url = url.slice(0, endRegexEscape) + `\\/?($|index(\\.html)?)`;
     } else if (url.endsWith(Suffix.Html)) {
       endRegexEscape = url.length - Suffix.Html.length;
