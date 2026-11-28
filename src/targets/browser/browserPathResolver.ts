@@ -242,7 +242,7 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     let endRegexEscape = url.length;
     if (url === Suffix.Index || url.endsWith('/' + Suffix.Index)) {
       endRegexEscape = Math.max(0, url.length - Suffix.Index.length - 1);
-      url = url.slice(0, endRegexEscape) + `\\/?($|index(\\.html)?)`;
+      url = url.slice(0, endRegexEscape) + `\\/?(index(\\.html)?)?`;
     } else if (url.endsWith(Suffix.Html)) {
       endRegexEscape = url.length - Suffix.Html.length;
       url = url.slice(0, endRegexEscape) + `(\\.html)?`;

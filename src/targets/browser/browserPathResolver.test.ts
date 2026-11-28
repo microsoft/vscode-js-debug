@@ -242,10 +242,19 @@ describe('BrowserPathResolver', () => {
       expect(
         matchingUrls(
           'index.html',
-          ['/', '/index', '/index.html', '/Index.html', '/index.html?x=1', '/index.js', '/sub/'],
+          [
+            '/',
+            '/?x=1',
+            '/index',
+            '/index.html',
+            '/Index.html',
+            '/index.html?x=1',
+            '/index.js',
+            '/sub/',
+          ],
           { baseUrl: undefined },
         ),
-      ).to.deep.equal(['/', '/index', '/index.html', '/Index.html', '/index.html?x=1']);
+      ).to.deep.equal(['/', '/?x=1', '/index', '/index.html', '/Index.html', '/index.html?x=1']);
     });
 
     it('does not treat files ending with index.html as index files', () => {
