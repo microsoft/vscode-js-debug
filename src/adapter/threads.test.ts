@@ -8,12 +8,18 @@ import Cdp from '../cdp/api';
 import Connection from '../cdp/connection';
 import { NullTransport } from '../cdp/nullTransport';
 import { CdpProtocol } from '../cdp/protocol';
+import { DebugType } from '../common/contributionUtils';
 import { Logger } from '../common/logging/logger';
 import { upcastPartial } from '../common/objUtils';
 import { getDeferred } from '../common/promiseUtil';
 import { ISourcePathResolver } from '../common/sourcePathResolver';
-import { edgeLaunchConfigDefaults } from '../configuration';
+import {
+  AnyLaunchConfiguration,
+  edgeLaunchConfigDefaults,
+  extensionHostConfigDefaults,
+} from '../configuration';
 import Dap from '../dap/api';
+import * as errors from '../dap/errors';
 import { ITarget } from '../targets/targets';
 import { NullTelemetryReporter } from '../telemetry/nullTelemetryReporter';
 import { ShutdownOrder, ShutdownParticipants } from '../ui/shutdownParticipants';
@@ -141,38 +147,12 @@ describe('Thread execution contexts', () => {
   });
 });
 
-describe('Thread interrupted steps', () => {
-  const makeCallFrame = (
-    scriptId: string,
-    lineNumber: number,
-    columnNumber = 0,
-  ): Cdp.Debugger.CallFrame => ({
-    callFrameId: `frame-${scriptId}-${lineNumber}`,
-    functionName: '',
-    location: { scriptId, lineNumber, columnNumber },
-    url: '',
-    scopeChain: [],
-    this: { type: 'undefined' },
-  });
-
-  it('sets a one-shot breakpoint to finish stepOver interrupted by an entry breakpoint', async () => {
+describe('Thread enableNetworking', () => {
+  const createThread = (config: AnyLaunchConfiguration) => {
     const transport = new NullTransport();
     const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
     const shutdown = new ShutdownParticipants();
-    const stoppedEvents: Dap.StoppedEventParams[] = [];
-    const dap = upcastPartial<Dap.Api>({
-      loadedSource: stub(),
-      thread: stub(),
-      stopped: params => {
-        stoppedEvents.push(params);
-      },
-    });
-    const config = {
-      ...edgeLaunchConfigDefaults,
-      sourceMaps: false,
-      smartStep: false,
-      enableContentValidation: false,
-    };
+    const dap = upcastPartial<Dap.Api>({ loadedSource: stub(), thread: stub() });
     const container = new SourceContainer(
       dap,
       upcastPartial({}),
@@ -187,13 +167,112 @@ describe('Thread interrupted steps', () => {
       upcastPartial({}),
       upcastPartial({}),
     );
-    const breakpointManager = upcastPartial<BreakpointManager>({
-      executionContextWasCleared: stub(),
-      isEntrypointBreak: (ids: string[]) => ids.includes('entry-bp'),
-      disableEntrypointBreaks: async () => {},
-      shouldPauseAt: async (_event, ids) => ids.length === 0,
-      registerBreakpointsHit: stub(),
+    const thread = new Thread(
+      container,
+      connection.rootSession(),
+      dap,
+      upcastPartial<ITarget>({ initialize: stub(), scriptUrlToUrl: url => url }),
+      upcastPartial({}),
+      Logger.null,
+      upcastPartial({}),
+      upcastPartial({}),
+      config,
+      upcastPartial<BreakpointManager>({ executionContextWasCleared: stub() }),
+      upcastPartial({}),
+      upcastPartial<IExceptionPauseService>({ apply: stub() }),
+      upcastPartial({}),
+      shutdown,
+      {},
+    );
+    return { transport, connection, thread };
+  };
+
+  it('rejects without calling Network.enable for extensionHost sessions', async () => {
+    const { transport, connection, thread } = createThread({
+      ...extensionHostConfigDefaults,
+      type: DebugType.ExtensionHost,
     });
+    const sentMethods: string[] = [];
+    transport.onDidSendEmitter.event(msg => {
+      if ('method' in msg && msg.method) {
+        sentMethods.push(msg.method);
+      }
+    });
+
+    let err: unknown;
+    try {
+      await thread.enableNetworking({ mirrorEvents: [] });
+    } catch (e) {
+      err = e;
+    }
+
+    expect(err).to.deep.equal(errors.networkingNotAvailable());
+    expect(sentMethods).to.not.include('Network.enable');
+    connection.close();
+  });
+
+  it('calls Network.enable for non-extensionHost sessions', async () => {
+    const { transport, connection, thread } = createThread(edgeLaunchConfigDefaults);
+    const sentMethods: string[] = [];
+    transport.onDidSendEmitter.event(msg => {
+      if ('id' in msg && 'method' in msg && msg.id !== undefined) {
+        sentMethods.push(msg.method!);
+        queueMicrotask(() => {
+          transport.injectMessage({ id: msg.id!, result: {} });
+        });
+      }
+    });
+
+    const result = await thread.enableNetworking({ mirrorEvents: [] });
+    expect(result).to.deep.equal({});
+    expect(sentMethods).to.include('Network.enable');
+    connection.close();
+  });
+});
+
+describe('Thread interrupted steps', () => {
+  const location = (scriptId: string, lineNumber: number, columnNumber = 0) => ({
+    scriptId,
+    lineNumber,
+    columnNumber,
+  });
+
+  const frame = (scriptId: string, lineNumber: number): Cdp.Debugger.CallFrame => ({
+    callFrameId: `${scriptId}:${lineNumber}`,
+    functionName: '',
+    functionLocation: location(scriptId, 0),
+    location: location(scriptId, lineNumber),
+    url: `file:///${scriptId}.js`,
+    scopeChain: [],
+    this: { type: 'undefined' },
+  });
+
+  it('finishes a step over which was cancelled by an entry breakpoint', async () => {
+    const transport = new NullTransport();
+    const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
+    const stopped: Dap.StoppedEventParams[] = [];
+    const dap = upcastPartial<Dap.Api>({
+      loadedSource: stub(),
+      thread: stub(),
+      stopped: params => {
+        stopped.push(params);
+      },
+    });
+    const config = { ...edgeLaunchConfigDefaults, sourceMaps: false };
+    const container = new SourceContainer(
+      dap,
+      upcastPartial({}),
+      Logger.null,
+      config,
+      upcastPartial({}),
+      upcastPartial<ISourcePathResolver>({ urlToAbsolutePath: async () => undefined }),
+      upcastPartial<ScriptSkipper>({
+        setSourceContainer: stub(),
+        initializeSkippingValueForSource: stub(),
+      }),
+      upcastPartial({}),
+      upcastPartial({}),
+    );
     const thread = new Thread(
       container,
       connection.rootSession(),
@@ -208,99 +287,64 @@ describe('Thread interrupted steps', () => {
       upcastPartial<IEvaluator>({ setReturnedValue: stub() }),
       upcastPartial({}),
       config,
-      breakpointManager,
+      upcastPartial<BreakpointManager>({
+        isEntrypointBreak: ids => ids.includes('entry'),
+        disableEntrypointBreaks: async () => undefined,
+        shouldPauseAt: async (_event, ids) => !ids.length,
+        registerBreakpointsHit: stub(),
+      }),
       upcastPartial({}),
       upcastPartial<IExceptionPauseService>({ apply: stub() }),
       upcastPartial<SmartStepper>({ getSmartStepDirection: async () => undefined }),
-      shutdown,
+      new ShutdownParticipants(),
       {},
     );
     thread.dapInitialized();
 
-    const sent: Array<{ method: string; params: unknown }> = [];
+    const sent: CdpProtocol.ICommand[] = [];
     transport.onDidSendEmitter.event(msg => {
-      if ('id' in msg && 'method' in msg && msg.id !== undefined) {
-        const req = msg as CdpProtocol.ICommand;
-        sent.push({ method: req.method, params: req.params });
-        queueMicrotask(() => {
-          const result = req.method === 'Debugger.setBreakpoint'
-            ? {
-              breakpointId: 'step-resume-bp',
-              actualLocation: { scriptId: 'main', lineNumber: 2, columnNumber: 0 },
-            }
-            : {};
-          transport.injectMessage({ id: req.id!, result });
-        });
+      const request = msg as CdpProtocol.ICommand;
+      sent.push(request);
+      let result: object = {};
+      if (request.method === 'Debugger.getPossibleBreakpoints') {
+        const { restrictToFunction } = request.params as Cdp.Debugger.GetPossibleBreakpointsParams;
+        result = {
+          locations: restrictToFunction ? [location('main', 1), location('main', 2)] : [],
+        };
+      } else if (request.method === 'Debugger.setBreakpoint') {
+        const params = request.params as Cdp.Debugger.SetBreakpointParams;
+        result = { breakpointId: `recover:${params.location.lineNumber}` };
       }
+      queueMicrotask(() => transport.injectMessage({ id: request.id!, result }));
     });
-
-    transport.injectMessage({
-      method: 'Runtime.executionContextCreated',
-      params: { context: { id: 1, uniqueId: 'ctx-1', name: '', origin: '' } },
-    });
-    for (const scriptId of ['main', 'mod', 'loader']) {
-      transport.injectMessage({
-        method: 'Debugger.scriptParsed',
-        params: {
-          scriptId,
-          url: `file:///${scriptId}.js`,
-          startLine: 0,
-          startColumn: 0,
-          endLine: 100,
-          endColumn: 0,
-          executionContextId: 1,
-          hash: scriptId,
-          buildId: '',
-        },
-      });
-    }
-
-    const onPaused = (params: Cdp.Debugger.PausedEvent) =>
+    const takeSent = () => sent.splice(0).map(m => m.method);
+    const pause = (hitBreakpoints: string[], callFrames: Cdp.Debugger.CallFrame[]) =>
       (
         thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
-      )._onPaused(params);
+      )._onPaused({ reason: 'other', hitBreakpoints, callFrames });
 
-    // Initial pause at main:2 (depth 2)
-    await onPaused({
-      reason: 'other',
-      hitBreakpoints: [],
-      callFrames: [makeCallFrame('main', 1, 0), makeCallFrame('loader', 10, 0)],
-    });
-    stoppedEvents.length = 0;
-
-    // Start stepOver on main:2
+    await pause([], [frame('main', 1)]);
     await thread.stepOver();
-    sent.length = 0;
+    stopped.length = 0;
+    takeSent();
 
-    // EntryBreakpoint hits inside mod.js at depth 4 (> targetFrameDepth 2)
-    await onPaused({
-      reason: 'ambiguous',
-      hitBreakpoints: ['entry-bp'],
-      callFrames: [
-        makeCallFrame('mod', 0, 0),
-        makeCallFrame('loader', 50, 0),
-        makeCallFrame('main', 1, 12),
-        makeCallFrame('loader', 10, 0),
-      ],
-    });
+    await pause(['entry'], [frame('mod', 0), frame('main', 1)]);
+    expect(takeSent()).to.deep.equal([
+      'Debugger.getPossibleBreakpoints',
+      'Debugger.getPossibleBreakpoints',
+      'Debugger.setBreakpoint',
+      'Debugger.setBreakpoint',
+      'Debugger.resume',
+    ]);
 
-    expect(sent.map(m => m.method)).to.deep.equal(['Debugger.setBreakpoint', 'Debugger.resume']);
-    expect(sent[0].params).to.deep.equal({
-      location: { scriptId: 'main', lineNumber: 2, columnNumber: 0 },
-    });
-    expect(stoppedEvents).to.be.empty;
+    // The same function further down the stack, as in recursion, doesn't count.
+    await pause(['recover:2'], [frame('main', 2), frame('main', 1)]);
+    expect(takeSent()).to.deep.equal(['Debugger.resume']);
+    expect(stopped).to.be.empty;
 
-    // Now the one-shot step-resume breakpoint hits on main:3 (depth 2)
-    sent.length = 0;
-    await onPaused({
-      reason: 'other',
-      hitBreakpoints: ['step-resume-bp'],
-      callFrames: [makeCallFrame('main', 2, 0), makeCallFrame('loader', 10, 0)],
-    });
-
-    expect(sent.map(m => m.method)).to.include('Debugger.removeBreakpoint');
-    expect(stoppedEvents).to.have.lengthOf(1);
-    expect(stoppedEvents[0].reason).to.equal('step');
+    await pause(['recover:2'], [frame('main', 2)]);
+    expect(takeSent()).to.include('Debugger.removeBreakpoint');
+    expect(stopped.map(s => s.reason)).to.deep.equal(['step']);
 
     connection.close();
   });

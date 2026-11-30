@@ -47,6 +47,7 @@ import {
 } from './source';
 import { IPreferredUiLocation, SourceContainer } from './sourceContainer';
 import { InlinedFrame, isStackFrameElement, StackFrame, StackTrace } from './stackTrace';
+import { StepRecovery } from './stepRecovery';
 import { breakOnWasmInit, breakOnWasmSourceUrl } from './templates/breakOnWasm';
 import {
   serializeForClipboard,
@@ -204,6 +205,7 @@ export class Thread implements IVariableStoreLocationProvider {
   private _scriptWithSourceMapHandler?: ScriptWithSourceMapHandler;
   private _sourceMapDisabler?: SourceMapDisabler;
   private _expectedPauseReason?: ExpectedPauseReason;
+  private _stepRecovery?: StepRecovery;
   private _excludedCallers: readonly Dap.ExcludedCaller[] = [];
   private _enabledCustomBreakpoints?: ReadonlySet<string>;
   /** Last parsed WASM script ID. Set immediately before breaking in {@link _breakOnWasmScriptId} */
@@ -356,12 +358,11 @@ export class Thread implements IVariableStoreLocationProvider {
 
   public stepOut(): Promise<Dap.StepOutResult | Dap.Error> {
     return this.stateQueue.enqueue('stepOut', async () => {
+      const depth = this._pausedDetails?.event.callFrames.length;
       this._expectedPauseReason = {
         reason: 'step',
         direction: StepDirection.Out,
-        targetFrameDepth: this._pausedDetails
-          ? Math.max(0, this._pausedDetails.event.callFrames.length - 1)
-          : undefined,
+        targetFrameDepth: depth && depth - 1,
       };
 
       if (await this._cdp.Debugger.stepOut({})) {
@@ -822,6 +823,10 @@ export class Thread implements IVariableStoreLocationProvider {
   async enableNetworking({
     mirrorEvents,
   }: Dap.EnableNetworkingParams): Promise<Dap.EnableNetworkingResult> {
+    if (this.launchConfig.type === DebugType.ExtensionHost) {
+      throw errors.networkingNotAvailable();
+    }
+
     const ok = await this._cdp.Network.enable({});
     if (!ok) {
       throw errors.networkingNotAvailable();
@@ -1004,6 +1009,7 @@ export class Thread implements IVariableStoreLocationProvider {
       removedContexts.map(context => context.remove(this._sourceContainer)),
     );
     this._breakpointManager.executionContextWasCleared();
+    await this._clearStepRecovery();
 
     if (pausedDetails && pausedDetails === this._pausedDetails && !this.disposed) {
       this.onResumed();
@@ -1027,60 +1033,24 @@ export class Thread implements IVariableStoreLocationProvider {
     this.exceptionPause.apply(this._cdp);
   }
 
-  private async _continueInterruptedStep(
-    event: Cdp.Debugger.PausedEvent,
-    expected: Extract<ExpectedPauseReason, { reason: 'step' }>,
-  ): Promise<boolean> {
-    if (
-      expected.targetFrameDepth === undefined
-      || (expected.direction !== StepDirection.Over && expected.direction !== StepDirection.Out)
-    ) {
-      return false;
-    }
-
-    if (event.callFrames.length > expected.targetFrameDepth) {
-      const targetFrame = event.callFrames[event.callFrames.length - expected.targetFrameDepth];
-      if (targetFrame) {
-        const bp = await this._cdp.Debugger.setBreakpoint({
-          location: {
-            scriptId: targetFrame.location.scriptId,
-            lineNumber: targetFrame.location.lineNumber + 1,
-            columnNumber: 0,
-          },
-        });
-        if (bp) {
-          expected.stepResumeBreakpointId = bp.breakpointId;
-          await this._cdp.Debugger.resume({});
-          return true;
-        }
-      }
-      await this._cdp.Debugger.stepOut({});
-      return true;
-    }
-
-    if (expected.direction === StepDirection.Over) {
-      await this._cdp.Debugger.stepOver({});
-      return true;
-    }
-
-    return false;
+  private async _clearStepRecovery() {
+    const recovery = this._stepRecovery;
+    this._stepRecovery = undefined;
+    await recovery?.dispose();
   }
 
   private async _onPaused(event: Cdp.Debugger.PausedEvent) {
-    const hitBreakpoints = [...(event.hitBreakpoints ?? [])];
-    if (
-      this._expectedPauseReason?.reason === 'step'
-      && this._expectedPauseReason.stepResumeBreakpointId
-    ) {
-      const bpId = this._expectedPauseReason.stepResumeBreakpointId;
-      this._expectedPauseReason.stepResumeBreakpointId = undefined;
-      await this._cdp.Debugger.removeBreakpoint({ breakpointId: bpId }).catch(() => {});
-      const idx = hitBreakpoints.indexOf(bpId);
-      if (idx !== -1) {
-        hitBreakpoints.splice(idx, 1);
-        event.hitBreakpoints = hitBreakpoints;
+    let hitBreakpoints = event.hitBreakpoints ?? [];
+    const recovery = this._stepRecovery;
+    if (recovery && hitBreakpoints.some(id => recovery.owns(id))) {
+      hitBreakpoints = hitBreakpoints.filter(id => !recovery.owns(id));
+      if (!hitBreakpoints.length && !recovery.canFinishAt(event.callFrames)) {
+        return this._cdp.Debugger.resume({});
       }
+
+      event = { ...event, hitBreakpoints };
     }
+
     // "Break on start" is not actually a by-spec reason in CDP, it's added on from Node.js, so cast `as string`:
     // https://github.com/nodejs/node/blob/9cbf6af5b5ace0cc53c1a1da3234aeca02522ec6/src/node_contextify.cc#L913
     // And Deno uses `debugCommand:
@@ -1144,16 +1114,20 @@ export class Thread implements IVariableStoreLocationProvider {
       } else if (expectedPauseReason?.reason === 'step') {
         // Check if we're in the middle of a step, e.g. stepping over a
         // function compilation. Stepping in should still remain paused.
-        // For non-instrumentation pauses (e.g. EntryBreakpoint), V8 cancels the
-        // active step when pausing on the breakpoint, so resume the step manually.
         if (expectedPauseReason.direction === StepDirection.In) {
           // no-op
-        } else if (
-          event.reason !== 'instrumentation'
-          && (await this._continueInterruptedStep(event, expectedPauseReason))
-        ) {
-          return;
         } else {
+          // V8 keeps stepping after an instrumentation pause, but pausing on a
+          // breakpoint (such as an entry breakpoint) cancels the step.
+          const { targetFrameDepth } = expectedPauseReason;
+          if (event.reason !== 'instrumentation' && targetFrameDepth && !this._stepRecovery) {
+            this._stepRecovery = await StepRecovery.create(
+              this._cdp,
+              event.callFrames,
+              targetFrameDepth,
+            );
+          }
+
           return this._cdp.Debugger.resume({});
         }
       } else {
@@ -1171,15 +1145,12 @@ export class Thread implements IVariableStoreLocationProvider {
         );
 
       if (!wantsPause) {
-        if (
-          this._expectedPauseReason?.reason === 'step'
-          && (await this._continueInterruptedStep(event, this._expectedPauseReason))
-        ) {
-          return;
-        }
         return this.resume();
       }
     }
+
+    // We're going to stop (or start another step), so any recovery is finished.
+    await this._clearStepRecovery();
 
     const stepInBreakpoint = this._waitingForStepIn?.intoTargetBreakpoint;
     if (stepInBreakpoint) {

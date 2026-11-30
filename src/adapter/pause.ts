@@ -30,8 +30,8 @@ export type ExpectedPauseReason =
     reason: 'step';
     description?: string;
     direction: StepDirection;
+    /** For step over and out, the stack depth at or below which the step finishes. */
     targetFrameDepth?: number;
-    stepResumeBreakpointId?: string;
   };
 
 export interface IPausedDetails {
