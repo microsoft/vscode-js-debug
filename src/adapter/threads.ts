@@ -320,7 +320,7 @@ export class Thread implements IVariableStoreLocationProvider {
       this._expectedPauseReason = {
         reason: 'step',
         direction: StepDirection.Over,
-        targetFrameDepth: this._pausedDetails?.event.callFrames.length,
+        targetFrames: this._pausedDetails?.event.callFrames,
       };
       const skipList = await this.getCurrentSkipList(StepDirection.Over);
       if (await this._cdp.Debugger.stepOver({ skipList })) {
@@ -358,11 +358,10 @@ export class Thread implements IVariableStoreLocationProvider {
 
   public stepOut(): Promise<Dap.StepOutResult | Dap.Error> {
     return this.stateQueue.enqueue('stepOut', async () => {
-      const depth = this._pausedDetails?.event.callFrames.length;
       this._expectedPauseReason = {
         reason: 'step',
         direction: StepDirection.Out,
-        targetFrameDepth: depth && depth - 1,
+        targetFrames: this._pausedDetails?.event.callFrames.slice(1),
       };
 
       if (await this._cdp.Debugger.stepOut({})) {
@@ -1119,12 +1118,12 @@ export class Thread implements IVariableStoreLocationProvider {
         } else {
           // V8 keeps stepping after an instrumentation pause, but pausing on a
           // breakpoint (such as an entry breakpoint) cancels the step.
-          const { targetFrameDepth } = expectedPauseReason;
-          if (event.reason !== 'instrumentation' && targetFrameDepth && !this._stepRecovery) {
+          const { targetFrames } = expectedPauseReason;
+          if (event.reason !== 'instrumentation' && targetFrames && !this._stepRecovery) {
             this._stepRecovery = await StepRecovery.create(
               this._cdp,
               event.callFrames,
-              targetFrameDepth,
+              targetFrames,
             );
           }
 

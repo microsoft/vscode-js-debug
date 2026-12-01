@@ -29,6 +29,7 @@ import { IExceptionPauseService } from './exceptionPauseService';
 import { ScriptSkipper } from './scriptSkipper/implementation';
 import { SmartStepper } from './smartStepping';
 import { SourceContainer } from './sourceContainer';
+import { maxRecoveryBreakpoints } from './stepRecovery';
 import { Thread } from './threads';
 
 describe('Thread execution contexts', () => {
@@ -247,7 +248,7 @@ describe('Thread interrupted steps', () => {
     this: { type: 'undefined' },
   });
 
-  it('finishes a step over which was cancelled by an entry breakpoint', async () => {
+  async function setup(breakLocationCount = 2) {
     const transport = new NullTransport();
     const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
     const stopped: Dap.StoppedEventParams[] = [];
@@ -309,7 +310,9 @@ describe('Thread interrupted steps', () => {
       if (request.method === 'Debugger.getPossibleBreakpoints') {
         const { restrictToFunction } = request.params as Cdp.Debugger.GetPossibleBreakpointsParams;
         result = {
-          locations: restrictToFunction ? [location('main', 1), location('main', 2)] : [],
+          locations: restrictToFunction
+            ? Array.from({ length: breakLocationCount }, (_, i) => location('main', i + 1))
+            : [],
         };
       } else if (request.method === 'Debugger.setBreakpoint') {
         const params = request.params as Cdp.Debugger.SetBreakpointParams;
@@ -323,12 +326,24 @@ describe('Thread interrupted steps', () => {
         thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
       )._onPaused({ reason: 'other', hitBreakpoints, callFrames });
 
-    await pause([], [frame('main', 1)]);
-    await thread.stepOver();
-    stopped.length = 0;
-    takeSent();
+    return { thread, stopped, pause, takeSent, close: () => connection.close() };
+  }
 
-    await pause(['entry'], [frame('mod', 0), frame('main', 1)]);
+  /** Pauses in `main`, called by `entry`, and starts a step over. */
+  async function stepOverInMain(breakLocationCount?: number) {
+    const t = await setup(breakLocationCount);
+    await t.pause([], [frame('main', 1), frame('entry', 1)]);
+    await t.thread.stepOver();
+    t.stopped.length = 0;
+    t.takeSent();
+    return t;
+  }
+
+  it('finishes a step over which was cancelled by an entry breakpoint', async () => {
+    const { pause, takeSent, stopped, close } = await stepOverInMain();
+
+    // The loader frame between the module and `main` gets no breakpoints.
+    await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)]);
     expect(takeSent()).to.deep.equal([
       'Debugger.getPossibleBreakpoints',
       'Debugger.getPossibleBreakpoints',
@@ -338,14 +353,33 @@ describe('Thread interrupted steps', () => {
     ]);
 
     // The same function further down the stack, as in recursion, doesn't count.
-    await pause(['recover:2'], [frame('main', 2), frame('main', 1)]);
+    await pause(['recover:2'], [frame('main', 2), frame('main', 1), frame('entry', 1)]);
     expect(takeSent()).to.deep.equal(['Debugger.resume']);
     expect(stopped).to.be.empty;
 
-    await pause(['recover:2'], [frame('main', 2)]);
+    await pause(['recover:2'], [frame('main', 2), frame('entry', 1)]);
     expect(takeSent()).to.include('Debugger.removeBreakpoint');
     expect(stopped.map(s => s.reason)).to.deep.equal(['step']);
 
-    connection.close();
+    close();
+  });
+
+  it('does not recover when paused on an unrelated stack', async () => {
+    const { pause, takeSent, close } = await stepOverInMain();
+
+    // For example, another async function continuing during the step.
+    await pause(['entry'], [frame('mod', 0), frame('other', 1)]);
+    expect(takeSent()).to.deep.equal(['Debugger.resume']);
+
+    close();
+  });
+
+  it('does not recover in a function with too many break locations', async () => {
+    const { pause, takeSent, close } = await stepOverInMain(maxRecoveryBreakpoints + 1);
+
+    await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)]);
+    expect(takeSent()).to.deep.equal(['Debugger.getPossibleBreakpoints', 'Debugger.resume']);
+
+    close();
   });
 });

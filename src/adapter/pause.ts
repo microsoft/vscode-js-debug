@@ -30,8 +30,8 @@ export type ExpectedPauseReason =
     reason: 'step';
     description?: string;
     direction: StepDirection;
-    /** For step over and out, the stack depth at or below which the step finishes. */
-    targetFrameDepth?: number;
+    /** For step over and out, the frame the step should finish in and those below it. */
+    targetFrames?: ReadonlyArray<Cdp.Debugger.CallFrame>;
   };
 
 export interface IPausedDetails {

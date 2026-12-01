@@ -10,6 +10,9 @@ import Cdp from '../cdp/api';
  */
 export const maxRecoveryBreakpoints = 200;
 
+/** `getPossibleBreakpoints` returns no more than this many locations. */
+const maxPossibleBreakpoints = 1000;
+
 const locationKey = (l: Cdp.Debugger.Location) => `${l.scriptId}:${l.lineNumber}:${l.columnNumber}`;
 
 const functionKey = (frame: Cdp.Debugger.CallFrame) =>
@@ -19,68 +22,61 @@ const functionKey = (frame: Cdp.Debugger.CallFrame) =>
  * Stands in for a step over or step out which V8 cancelled because it paused
  * on a breakpoint that we don't want to stop at.
  *
- * Similar to what V8 does for its own steps, this sets breakpoints on the break
- * locations of the functions the step could finish in, and only accepts a hit
- * once the stack has unwound far enough. A single breakpoint on a guessed
- * "next" location would not do, since execution can continue anywhere in the
- * caller: on the same line, past a `return`, or in a `catch` block.
+ * This sets breakpoints on the break locations of the function the step should
+ * finish in, and only accepts a hit once the stack has unwound far enough. A
+ * single breakpoint on a guessed "next" location would not do, since execution
+ * can continue anywhere in that function: on the same line, at a `return`, or
+ * in a `catch` block.
  */
 export class StepRecovery {
   /**
-   * Sets recovery breakpoints for a step which may finish once the stack is at
-   * most `targetFrameDepth` frames deep. Returns undefined if there's no
-   * function that the step could finish in.
+   * Sets recovery breakpoints for a step which may finish in the first of the
+   * `targetFrames`, which are followed by the frames below it at the time the
+   * step started. Returns undefined if the step can't be recovered.
    */
   public static async create(
     cdp: Cdp.Api,
     callFrames: ReadonlyArray<Cdp.Debugger.CallFrame>,
-    targetFrameDepth: number,
+    targetFrames: ReadonlyArray<Cdp.Debugger.CallFrame>,
   ): Promise<StepRecovery | undefined> {
-    // Frames lower in the stack are included as exceptions can unwind into
-    // them, but the nearest frames get first claim on the breakpoints.
-    const frames = callFrames
-      .slice(Math.max(0, callFrames.length - targetFrameDepth))
-      .filter(f => f.functionLocation && !f.url.startsWith('node:'));
+    // We may have paused somewhere unrelated to the step, such as in another
+    // async continuation. Only recover if the step's frames are still there.
+    const offset = callFrames.length - targetFrames.length;
+    if (
+      offset < 0
+      || targetFrames.some((f, i) => functionKey(f) !== functionKey(callFrames[offset + i]))
+    ) {
+      return undefined;
+    }
 
-    const functions = new Set<string | undefined>();
-    const locations = new Map<string, Cdp.Debugger.Location>();
-    for (const frame of frames) {
-      const remaining = maxRecoveryBreakpoints - locations.size;
-      if (remaining <= 0) {
-        break;
-      }
+    // Other callers are left alone: some run very often during a step, such as
+    // `require` hooks, and each hit costs a pause.
+    const frame = callFrames[offset];
+    if (!frame?.functionLocation || frame.url.startsWith('node:')) {
+      return undefined;
+    }
 
-      if (functions.has(functionKey(frame))) {
-        continue;
-      }
-
-      functions.add(functionKey(frame));
-      for (
-        const { scriptId, lineNumber, columnNumber } of await breakLocations(
-          cdp,
-          frame,
-          remaining,
-        )
-      ) {
-        const location = { scriptId, lineNumber, columnNumber };
-        locations.set(locationKey(location), location);
-      }
+    const locations = await breakLocations(cdp, frame);
+    if (!locations) {
+      return undefined;
     }
 
     const set = await Promise.all(
-      [...locations.values()].map(location => cdp.Debugger.setBreakpoint({ location })),
+      locations.map(({ scriptId, lineNumber, columnNumber }) =>
+        cdp.Debugger.setBreakpoint({ location: { scriptId, lineNumber, columnNumber } })
+      ),
     );
     const ids = set.flatMap(bp => bp ? [bp.breakpointId] : []);
 
     return ids.length
-      ? new StepRecovery(cdp, targetFrameDepth, functions, new Set(ids))
+      ? new StepRecovery(cdp, targetFrames.length, functionKey(frame), new Set(ids))
       : undefined;
   }
 
   private constructor(
     private readonly cdp: Cdp.Api,
     private readonly targetFrameDepth: number,
-    private readonly functions: ReadonlySet<string | undefined>,
+    private readonly targetFunction: string | undefined,
     private readonly breakpointIds: ReadonlySet<Cdp.Debugger.BreakpointId>,
   ) {}
 
@@ -92,7 +88,7 @@ export class StepRecovery {
   /** Whether the step can finish with the given call stack. */
   public canFinishAt(callFrames: ReadonlyArray<Cdp.Debugger.CallFrame>) {
     return callFrames.length <= this.targetFrameDepth
-      && this.functions.has(functionKey(callFrames[0]));
+      && functionKey(callFrames[0]) === this.targetFunction;
   }
 
   /** Removes the recovery breakpoints. */
@@ -106,10 +102,12 @@ export class StepRecovery {
 }
 
 /**
- * Gets up to `limit` break locations of the frame's function, preferring those
- * which follow its current location.
+ * Gets the break locations of the frame's function. Returns undefined if there
+ * are more than `maxRecoveryBreakpoints`, or if we can't tell that we have all
+ * of them: breakpoints on only some could be missed by the step, and then stop
+ * a much later call of the function.
  */
-async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame, limit: number) {
+async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame) {
   // `restrictToFunction` picks the innermost function containing `start`. We
   // can't pass the function's own location: a nested function can start at the
   // same position, for example at the very beginning of a module.
@@ -119,12 +117,9 @@ async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame, limit
     return result?.locations.filter(l => l.type !== 'debuggerStatement') ?? [];
   };
 
-  const after = await fromStart(frame.location);
-  if (after.length >= limit) {
-    // Keep the function's return, if we have it, so that the step can't run
-    // past the end of a large function.
-    const end = after.filter(l => l.type === 'return').pop();
-    return end ? [...after.slice(0, limit - 1), end] : after.slice(0, limit);
+  const own = await fromStart(frame.location);
+  if (own.length > maxRecoveryBreakpoints) {
+    return undefined;
   }
 
   // Locations before the current one can be reached again, e.g. in a loop.
@@ -133,13 +128,12 @@ async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame, limit
     start: frame.functionLocation!,
     end: frame.location,
   });
-  let unknown = before?.locations ?? [];
-  if (unknown.length > limit - after.length) {
-    return after;
+  if (!before || before.locations.length >= maxPossibleBreakpoints) {
+    return undefined;
   }
 
-  const own = [...after];
-  const afterKeys = new Set(after.map(locationKey));
+  const afterKeys = new Set(own.map(locationKey));
+  let unknown = before.locations;
   while (unknown.length) {
     const group = await fromStart(unknown[0]);
     const groupKeys = new Set([unknown[0], ...group].map(locationKey));
@@ -147,6 +141,9 @@ async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame, limit
       own.push(
         ...unknown.filter(l => l.type !== 'debuggerStatement' && groupKeys.has(locationKey(l))),
       );
+      if (own.length > maxRecoveryBreakpoints) {
+        return undefined;
+      }
     }
 
     unknown = unknown.filter(l => !groupKeys.has(locationKey(l)));
