@@ -7,6 +7,7 @@ import { stub } from 'sinon';
 import Cdp from '../cdp/api';
 import Connection from '../cdp/connection';
 import { NullTransport } from '../cdp/nullTransport';
+import { CdpProtocol } from '../cdp/protocol';
 import { DebugType } from '../common/contributionUtils';
 import { Logger } from '../common/logging/logger';
 import { upcastPartial } from '../common/objUtils';
@@ -23,9 +24,12 @@ import { ITarget } from '../targets/targets';
 import { NullTelemetryReporter } from '../telemetry/nullTelemetryReporter';
 import { ShutdownOrder, ShutdownParticipants } from '../ui/shutdownParticipants';
 import { BreakpointManager } from './breakpoints';
+import { IEvaluator } from './evaluator';
 import { IExceptionPauseService } from './exceptionPauseService';
 import { ScriptSkipper } from './scriptSkipper/implementation';
+import { SmartStepper } from './smartStepping';
 import { SourceContainer } from './sourceContainer';
+import { maxRecoveryBreakpoints } from './stepRecovery';
 import { Thread } from './threads';
 
 describe('Thread execution contexts', () => {
@@ -224,5 +228,158 @@ describe('Thread enableNetworking', () => {
     expect(result).to.deep.equal({});
     expect(sentMethods).to.include('Network.enable');
     connection.close();
+  });
+});
+
+describe('Thread interrupted steps', () => {
+  const location = (scriptId: string, lineNumber: number, columnNumber = 0) => ({
+    scriptId,
+    lineNumber,
+    columnNumber,
+  });
+
+  const frame = (scriptId: string, lineNumber: number): Cdp.Debugger.CallFrame => ({
+    callFrameId: `${scriptId}:${lineNumber}`,
+    functionName: '',
+    functionLocation: location(scriptId, 0),
+    location: location(scriptId, lineNumber),
+    url: `file:///${scriptId}.js`,
+    scopeChain: [],
+    this: { type: 'undefined' },
+  });
+
+  async function setup(breakLocationCount = 2) {
+    const transport = new NullTransport();
+    const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
+    const stopped: Dap.StoppedEventParams[] = [];
+    const dap = upcastPartial<Dap.Api>({
+      loadedSource: stub(),
+      thread: stub(),
+      stopped: params => {
+        stopped.push(params);
+      },
+    });
+    const config = { ...edgeLaunchConfigDefaults, sourceMaps: false };
+    const container = new SourceContainer(
+      dap,
+      upcastPartial({}),
+      Logger.null,
+      config,
+      upcastPartial({}),
+      upcastPartial<ISourcePathResolver>({ urlToAbsolutePath: async () => undefined }),
+      upcastPartial<ScriptSkipper>({
+        setSourceContainer: stub(),
+        initializeSkippingValueForSource: stub(),
+      }),
+      upcastPartial({}),
+      upcastPartial({}),
+    );
+    const thread = new Thread(
+      container,
+      connection.rootSession(),
+      dap,
+      upcastPartial<ITarget>({
+        initialize: stub(),
+        scriptUrlToUrl: url => url,
+        supportsCustomBreakpoints: () => false,
+      }),
+      upcastPartial({}),
+      Logger.null,
+      upcastPartial<IEvaluator>({ setReturnedValue: stub() }),
+      upcastPartial({}),
+      config,
+      upcastPartial<BreakpointManager>({
+        isEntrypointBreak: ids => ids.includes('entry'),
+        disableEntrypointBreaks: async () => undefined,
+        shouldPauseAt: async (_event, ids) => !ids.length,
+        registerBreakpointsHit: stub(),
+      }),
+      upcastPartial({}),
+      upcastPartial<IExceptionPauseService>({ apply: stub() }),
+      upcastPartial<SmartStepper>({ getSmartStepDirection: async () => undefined }),
+      new ShutdownParticipants(),
+      {},
+    );
+    thread.dapInitialized();
+
+    const sent: CdpProtocol.ICommand[] = [];
+    transport.onDidSendEmitter.event(msg => {
+      const request = msg as CdpProtocol.ICommand;
+      sent.push(request);
+      let result: object = {};
+      if (request.method === 'Debugger.getPossibleBreakpoints') {
+        const { restrictToFunction } = request.params as Cdp.Debugger.GetPossibleBreakpointsParams;
+        result = {
+          locations: restrictToFunction
+            ? Array.from({ length: breakLocationCount }, (_, i) => location('main', i + 1))
+            : [],
+        };
+      } else if (request.method === 'Debugger.setBreakpoint') {
+        const params = request.params as Cdp.Debugger.SetBreakpointParams;
+        result = { breakpointId: `recover:${params.location.lineNumber}` };
+      }
+      queueMicrotask(() => transport.injectMessage({ id: request.id!, result }));
+    });
+    const takeSent = () => sent.splice(0).map(m => m.method);
+    const pause = (hitBreakpoints: string[], callFrames: Cdp.Debugger.CallFrame[]) =>
+      (
+        thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
+      )._onPaused({ reason: 'other', hitBreakpoints, callFrames });
+
+    return { thread, stopped, pause, takeSent, close: () => connection.close() };
+  }
+
+  /** Pauses in `main`, called by `entry`, and starts a step over. */
+  async function stepOverInMain(breakLocationCount?: number) {
+    const t = await setup(breakLocationCount);
+    await t.pause([], [frame('main', 1), frame('entry', 1)]);
+    await t.thread.stepOver();
+    t.stopped.length = 0;
+    t.takeSent();
+    return t;
+  }
+
+  it('finishes a step over which was cancelled by an entry breakpoint', async () => {
+    const { pause, takeSent, stopped, close } = await stepOverInMain();
+
+    // The loader frame between the module and `main` gets no breakpoints.
+    await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)]);
+    expect(takeSent()).to.deep.equal([
+      'Debugger.getPossibleBreakpoints',
+      'Debugger.getPossibleBreakpoints',
+      'Debugger.setBreakpoint',
+      'Debugger.setBreakpoint',
+      'Debugger.resume',
+    ]);
+
+    // The same function further down the stack, as in recursion, doesn't count.
+    await pause(['recover:2'], [frame('main', 2), frame('main', 1), frame('entry', 1)]);
+    expect(takeSent()).to.deep.equal(['Debugger.resume']);
+    expect(stopped).to.be.empty;
+
+    await pause(['recover:2'], [frame('main', 2), frame('entry', 1)]);
+    expect(takeSent()).to.include('Debugger.removeBreakpoint');
+    expect(stopped.map(s => s.reason)).to.deep.equal(['step']);
+
+    close();
+  });
+
+  it('does not recover when paused on an unrelated stack', async () => {
+    const { pause, takeSent, close } = await stepOverInMain();
+
+    // For example, another async function continuing during the step.
+    await pause(['entry'], [frame('mod', 0), frame('other', 1)]);
+    expect(takeSent()).to.deep.equal(['Debugger.resume']);
+
+    close();
+  });
+
+  it('does not recover in a function with too many break locations', async () => {
+    const { pause, takeSent, close } = await stepOverInMain(maxRecoveryBreakpoints + 1);
+
+    await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)]);
+    expect(takeSent()).to.deep.equal(['Debugger.getPossibleBreakpoints', 'Debugger.resume']);
+
+    close();
   });
 });

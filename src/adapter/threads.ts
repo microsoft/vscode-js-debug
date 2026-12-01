@@ -47,6 +47,7 @@ import {
 } from './source';
 import { IPreferredUiLocation, SourceContainer } from './sourceContainer';
 import { InlinedFrame, isStackFrameElement, StackFrame, StackTrace } from './stackTrace';
+import { StepRecovery } from './stepRecovery';
 import { breakOnWasmInit, breakOnWasmSourceUrl } from './templates/breakOnWasm';
 import {
   serializeForClipboard,
@@ -204,6 +205,7 @@ export class Thread implements IVariableStoreLocationProvider {
   private _scriptWithSourceMapHandler?: ScriptWithSourceMapHandler;
   private _sourceMapDisabler?: SourceMapDisabler;
   private _expectedPauseReason?: ExpectedPauseReason;
+  private _stepRecovery?: StepRecovery;
   private _excludedCallers: readonly Dap.ExcludedCaller[] = [];
   private _enabledCustomBreakpoints?: ReadonlySet<string>;
   /** Last parsed WASM script ID. Set immediately before breaking in {@link _breakOnWasmScriptId} */
@@ -315,7 +317,11 @@ export class Thread implements IVariableStoreLocationProvider {
 
   public stepOver(): Promise<Dap.NextResult | Dap.Error> {
     return this.stateQueue.enqueue('stepOver', async () => {
-      this._expectedPauseReason = { reason: 'step', direction: StepDirection.Over };
+      this._expectedPauseReason = {
+        reason: 'step',
+        direction: StepDirection.Over,
+        targetFrames: this._pausedDetails?.event.callFrames,
+      };
       const skipList = await this.getCurrentSkipList(StepDirection.Over);
       if (await this._cdp.Debugger.stepOver({ skipList })) {
         return {};
@@ -352,7 +358,11 @@ export class Thread implements IVariableStoreLocationProvider {
 
   public stepOut(): Promise<Dap.StepOutResult | Dap.Error> {
     return this.stateQueue.enqueue('stepOut', async () => {
-      this._expectedPauseReason = { reason: 'step', direction: StepDirection.Out };
+      this._expectedPauseReason = {
+        reason: 'step',
+        direction: StepDirection.Out,
+        targetFrames: this._pausedDetails?.event.callFrames.slice(1),
+      };
 
       if (await this._cdp.Debugger.stepOut({})) {
         return {};
@@ -998,6 +1008,7 @@ export class Thread implements IVariableStoreLocationProvider {
       removedContexts.map(context => context.remove(this._sourceContainer)),
     );
     this._breakpointManager.executionContextWasCleared();
+    await this._clearStepRecovery();
 
     if (pausedDetails && pausedDetails === this._pausedDetails && !this.disposed) {
       this.onResumed();
@@ -1021,8 +1032,24 @@ export class Thread implements IVariableStoreLocationProvider {
     this.exceptionPause.apply(this._cdp);
   }
 
+  private async _clearStepRecovery() {
+    const recovery = this._stepRecovery;
+    this._stepRecovery = undefined;
+    await recovery?.dispose();
+  }
+
   private async _onPaused(event: Cdp.Debugger.PausedEvent) {
-    const hitBreakpoints = event.hitBreakpoints ?? [];
+    let hitBreakpoints = event.hitBreakpoints ?? [];
+    const recovery = this._stepRecovery;
+    if (recovery && hitBreakpoints.some(id => recovery.owns(id))) {
+      hitBreakpoints = hitBreakpoints.filter(id => !recovery.owns(id));
+      if (!hitBreakpoints.length && !recovery.canFinishAt(event.callFrames)) {
+        return this._cdp.Debugger.resume({});
+      }
+
+      event = { ...event, hitBreakpoints };
+    }
+
     // "Break on start" is not actually a by-spec reason in CDP, it's added on from Node.js, so cast `as string`:
     // https://github.com/nodejs/node/blob/9cbf6af5b5ace0cc53c1a1da3234aeca02522ec6/src/node_contextify.cc#L913
     // And Deno uses `debugCommand:
@@ -1085,11 +1112,21 @@ export class Thread implements IVariableStoreLocationProvider {
         // Check if there are any user-defined breakpoints on this line
       } else if (expectedPauseReason?.reason === 'step') {
         // Check if we're in the middle of a step, e.g. stepping over a
-        // function compilation. Stepping in should still remain paused,
-        // and an instrumentation pause in step out should not be possible.
+        // function compilation. Stepping in should still remain paused.
         if (expectedPauseReason.direction === StepDirection.In) {
           // no-op
         } else {
+          // V8 keeps stepping after an instrumentation pause, but pausing on a
+          // breakpoint (such as an entry breakpoint) cancels the step.
+          const { targetFrames } = expectedPauseReason;
+          if (event.reason !== 'instrumentation' && targetFrames && !this._stepRecovery) {
+            this._stepRecovery = await StepRecovery.create(
+              this._cdp,
+              event.callFrames,
+              targetFrames,
+            );
+          }
+
           return this._cdp.Debugger.resume({});
         }
       } else {
@@ -1110,6 +1147,9 @@ export class Thread implements IVariableStoreLocationProvider {
         return this.resume();
       }
     }
+
+    // We're going to stop (or start another step), so any recovery is finished.
+    await this._clearStepRecovery();
 
     const stepInBreakpoint = this._waitingForStepIn?.intoTargetBreakpoint;
     if (stepInBreakpoint) {
