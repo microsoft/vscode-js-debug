@@ -76,6 +76,8 @@ export interface IScopeRef {
   stackFrame: StackFrame;
   callFrameId: Cdp.Debugger.CallFrameId;
   scopeNumber: number;
+  /** Whether an object holds the scope's variables, as in `global` and `with` scopes. */
+  isObjectBased?: boolean;
 }
 
 const enum SortOrder {
@@ -1492,14 +1494,44 @@ class Scope implements IVariableContainer {
       throw new ProtocolError(errorFromException(evaluated.exceptionDetails));
     }
 
-    await this.context.cdp.Debugger.setVariableValue({
-      callFrameId: this.ref.callFrameId,
-      scopeNumber: this.ref.scopeNumber,
-      variableName: name,
-      newValue: toCallArgument(evaluated.result),
-    });
+    const newValue = toCallArgument(evaluated.result);
+    const ok = this.ref.isObjectBased
+      ? await this.setObjectProperty(name, newValue)
+      : await this.context.cdp.Debugger.setVariableValue({
+        callFrameId: this.ref.callFrameId,
+        scopeNumber: this.ref.scopeNumber,
+        variableName: name,
+        newValue,
+      });
+    if (!ok) {
+      throw new ProtocolError(errors.createUserError(l10n.t('Unable to set variable value')));
+    }
 
     return this.context.createVariableByType({ name }, evaluated.result);
+  }
+
+  /**
+   * Sets a variable of an object-based scope, which `setVariableValue` doesn't
+   * support. Returns false if the scope's object has no such property.
+   */
+  private async setObjectProperty(name: string, value: Cdp.Runtime.CallArgument) {
+    const result = await this.context.cdp.Runtime.callFunctionOn({
+      objectId: this.remoteObject.objectId,
+      functionDeclaration: `function(name, value) {
+        'use strict';
+        if (!(name in this)) return false;
+        this[name] = value;
+        return true;
+        ${getSourceSuffix()} }`,
+      arguments: [toCallArgument(name), value],
+      returnByValue: true,
+      silent: true,
+    });
+    if (result?.exceptionDetails) {
+      throw new ProtocolError(errorFromException(result.exceptionDetails));
+    }
+
+    return !!result?.result.value;
   }
 }
 

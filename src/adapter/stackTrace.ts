@@ -640,6 +640,7 @@ export class StackFrame implements IStackFrameElement {
       stackFrame: this,
       callFrameId: scope.callFrameId,
       scopeNumber,
+      isObjectBased: ['global', 'with'].includes(scope.chain[scopeNumber].type),
     };
 
     const extraProperties: IExtraProperty[] = [];
