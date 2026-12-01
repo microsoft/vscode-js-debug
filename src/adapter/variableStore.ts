@@ -179,6 +179,8 @@ interface IContextInit {
   sortOrder?: number;
   /** Indicates if this variable represents a custom property from debug.properties. */
   isCustomProperty?: boolean;
+  /** Expression which reads this variable in a scope, if its name can't be used. */
+  accessor?: string;
 }
 
 interface IContextSettings {
@@ -204,6 +206,8 @@ class VariableContext {
    * Indicates if this variable represents a custom property from debug.properties.
    */
   public readonly isCustomProperty?: boolean;
+  /** Expression which reads this variable in a scope, if its name can't be used. */
+  public readonly accessor?: string;
 
   public get customDescriptionGenerator() {
     return this.settings.customDescriptionGenerator;
@@ -223,6 +227,7 @@ class VariableContext {
     this.presentationHint = ctx.presentationHint;
     this.sortOrder = ctx.sortOrder || SortOrder.Default;
     this.isCustomProperty = ctx.isCustomProperty;
+    this.accessor = ctx.accessor;
   }
 
   /**
@@ -573,7 +578,7 @@ class VariableContext {
     const hasGetter = p.get && p.get.type !== 'undefined';
     const hasSetter = p.set && p.set.type !== 'undefined';
 
-    const ctx: Required<IContextInit> = {
+    const ctx: Required<Omit<IContextInit, 'accessor'>> = {
       name: p.name,
       sortOrder: SortOrder.Default,
       isCustomProperty: false,
@@ -675,7 +680,7 @@ class Variable implements IVariable {
     }
 
     if (!(parent instanceof Variable)) {
-      return this.context.name;
+      return this.context.accessor ?? this.context.name;
     }
 
     if (isCustomProperty) {
@@ -1460,11 +1465,9 @@ class Scope implements IVariableContainer {
   public async getChildren(_params: Dap.VariablesParams): Promise<IVariable[]> {
     const variables = await this.context.createObjectPropertyVars(this.remoteObject);
     const existing = new Set(variables.map(v => v.name));
-    for (const extraProperty of this.extraProperties) {
-      if (!existing.has(extraProperty.name)) {
-        variables.push(
-          this.context.createVariableByType({ name: extraProperty.name }, extraProperty.value),
-        );
+    for (const { name, accessor, value } of this.extraProperties) {
+      if (!existing.has(name)) {
+        variables.push(this.context.createVariableByType({ name, accessor }, value));
       }
     }
 
@@ -1534,6 +1537,8 @@ class Scope implements IVariableContainer {
 
 export interface IExtraProperty {
   name: string;
+  /** Expression which reads the property, if its name can't be used. */
+  accessor?: string;
   value: Cdp.Runtime.RemoteObject;
 }
 
