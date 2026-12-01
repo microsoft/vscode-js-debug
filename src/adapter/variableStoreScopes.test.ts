@@ -64,4 +64,48 @@ describe('VariableStore setVariable in scopes', () => {
       arguments: [{ value: 'a' }, { value: 42 }],
     });
   });
+
+  it('sets a variable via setVariableValue in a non-object-based scope', async () => {
+    const { set, setVariableValue, callFunctionOn } = setup(false);
+    setVariableValue.resolves({});
+
+    const result = await set();
+    expect(result.value).to.equal('42');
+    expect(callFunctionOn.called).to.be.false;
+    expect(setVariableValue.firstCall.args[0]).to.deep.equal({
+      callFrameId: 'frame',
+      scopeNumber: 0,
+      variableName: 'a',
+      newValue: { value: 42 },
+    });
+  });
+
+  it('reports an error when the property is missing on an object-based scope', async () => {
+    const { set, callFunctionOn } = setup(true);
+    callFunctionOn.resolves({ result: { type: 'boolean', value: false } });
+
+    const error = await set().then(() => undefined, (e: Error) => e);
+    expect(error?.message).to.contain('Unable to set variable value');
+  });
+
+  it('surfaces exceptions thrown when setting an object-based scope property', async () => {
+    const { set, callFunctionOn } = setup(true);
+    callFunctionOn.resolves({
+      result: { type: 'object', subtype: 'error' },
+      exceptionDetails: {
+        exceptionId: 1,
+        text: 'Uncaught',
+        lineNumber: 0,
+        columnNumber: 0,
+        exception: {
+          type: 'object',
+          subtype: 'error',
+          description: 'TypeError: Cannot assign to read only property',
+        },
+      },
+    });
+
+    const error = await set().then(() => undefined, (e: Error) => e);
+    expect(error?.message).to.contain('Cannot assign to read only property');
+  });
 });
