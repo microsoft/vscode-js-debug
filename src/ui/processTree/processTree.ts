@@ -68,7 +68,7 @@ export const processTree: IProcessTree = process.platform === 'win32'
 const DEBUG_FLAGS_PATTERN = once(() => {
   const parts = [
     // base inspect argument
-    '--inspect(?:-brk)?',
+    '--inspect(?:-brk|-wait)?',
 
     // START = argument. (Note that --inspect does not allow a space delimiter, so no need to handle it)
     '(?:=',
@@ -118,7 +118,7 @@ export function analyseArguments(args: string) {
   let address: string | undefined;
   let port: number | undefined;
 
-  // match --inspect, --inspect=1234, --inspect-brk, --inspect-brk=1234
+  // match --inspect, --inspect=1234, --inspect-brk, --inspect-brk=1234, --inspect-wait=1234
   let matches = DEBUG_FLAGS_PATTERN().exec(args);
   if (matches?.groups) {
     const portStr = matches.groups.port1 || matches.groups.port2;
