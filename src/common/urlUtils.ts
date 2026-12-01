@@ -437,7 +437,8 @@ export function urlToRegex(
   [escapeReStart, escapeReEnd]: [number, number] = [0, aPath.length],
 ) {
   if (escapeReEnd <= escapeReStart) {
-    return aPath;
+    // Nothing to escape, so handle all of aPath like a pre-escaped prefix
+    return aPath && `${charRangeToUrlReGroup(aPath, 0, aPath.length, false)}($|\\?)`;
   }
 
   const patterns: string[] = [];

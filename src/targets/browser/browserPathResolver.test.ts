@@ -230,6 +230,50 @@ describe('BrowserPathResolver', () => {
         }).absolutePathToUrlRegexp(path.join(testFixturesDir, 'web', 'x.js')),
       ).to.equal(urlToRegex('http://localhost:1234/override/x.js'));
     });
+
+    const matchingUrls = (file: string, urls: string[], options?: Partial<IOptions>) => {
+      const re = new RegExp(
+        resolver(options).absolutePathToUrlRegexp(path.join(testFixturesDir, 'web', file)),
+      );
+      return urls.filter(url => re.test(`http://localhost:1234${url}`));
+    };
+
+    it('makes a root index.html optional without a baseUrl', () => {
+      expect(
+        matchingUrls(
+          'index.html',
+          [
+            '/',
+            '/?x=1',
+            '/index',
+            '/index.html',
+            '/Index.html',
+            '/index.html?x=1',
+            '/index.js',
+            '/sub/',
+          ],
+          { baseUrl: undefined },
+        ),
+      ).to.deep.equal(['/', '/?x=1', '/index', '/index.html', '/Index.html', '/index.html?x=1']);
+    });
+
+    it('does not treat files ending with index.html as index files', () => {
+      const urls = [
+        '/ge',
+        '/genindex',
+        '/genindex.html',
+        '/sub/ge',
+        '/sub/genindex',
+        '/sub/genindex.html',
+      ];
+      expect({
+        root: matchingUrls('genindex.html', urls, { baseUrl: undefined }),
+        sub: matchingUrls(path.join('sub', 'genindex.html'), urls),
+      }).to.deep.equal({
+        root: ['/genindex', '/genindex.html'],
+        sub: ['/sub/genindex', '/sub/genindex.html'],
+      });
+    });
   });
 
   it('decodes relative source map source URLs', async () => {
