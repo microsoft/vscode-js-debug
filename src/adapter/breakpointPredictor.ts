@@ -2,7 +2,7 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
-import { promises as fs } from 'fs';
+import { createWriteStream, promises as fs } from 'fs';
 import { inject, injectable } from 'inversify';
 import * as path from 'path';
 import { Event } from 'vscode';
@@ -39,6 +39,131 @@ type DiscoveredMetadata = Omit<ISourceMapMetadata, 'sourceMapUrl'> & {
 type MetadataMap = Map<string, Set<DiscoveredMetadata>>;
 
 const longPredictionWarning = 10 * 1000;
+const jsonWriteChunkSize = 64 * 1024;
+
+function isSerializableJsonValue(value: unknown): boolean {
+  const t = typeof value;
+  return t !== 'undefined' && t !== 'function' && t !== 'symbol';
+}
+
+function resolveJsonValue(value: unknown, key: string): unknown {
+  if (value !== null && typeof value === 'object') {
+    const withToJson = value as { toJSON?: (key: string) => unknown };
+    if (typeof withToJson.toJSON === 'function') {
+      return withToJson.toJSON(key);
+    }
+  }
+  return value;
+}
+
+/**
+ * Streams a JSON-serializable value to disk in bounded chunks so large caches
+ * do not allocate a single multi-megabyte V8 string via `JSON.stringify`.
+ */
+export async function writeJsonToFile(filePath: string, value: unknown): Promise<void> {
+  const resolved = resolveJsonValue(value, '');
+  if (!isSerializableJsonValue(resolved)) {
+    return;
+  }
+
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const stream = createWriteStream(tempPath, { encoding: 'utf8' });
+  let buffer = '';
+
+  const flush = async () => {
+    if (!buffer) {
+      return;
+    }
+    const chunk = buffer;
+    buffer = '';
+    if (!stream.write(chunk)) {
+      await new Promise<void>((resolve, reject) => {
+        const onDrain = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const cleanup = () => {
+          stream.off('drain', onDrain);
+          stream.off('error', onError);
+        };
+        stream.once('drain', onDrain);
+        stream.once('error', onError);
+      });
+    }
+  };
+
+  const append = async (str: string) => {
+    buffer += str;
+    if (buffer.length >= jsonWriteChunkSize) {
+      await flush();
+    }
+  };
+
+  const writeValue = async (val: unknown): Promise<void> => {
+    if (val === null || typeof val === 'boolean' || typeof val === 'string') {
+      await append(JSON.stringify(val));
+      return;
+    }
+    if (typeof val === 'number') {
+      await append(Number.isFinite(val) ? String(val) : 'null');
+      return;
+    }
+    if (Array.isArray(val)) {
+      await append('[');
+      for (let i = 0; i < val.length; i++) {
+        if (i > 0) {
+          await append(',');
+        }
+        const elem = resolveJsonValue(val[i], String(i));
+        if (isSerializableJsonValue(elem)) {
+          await writeValue(elem);
+        } else {
+          await append('null');
+        }
+      }
+      await append(']');
+      return;
+    }
+    if (typeof val === 'object') {
+      await append('{');
+      let first = true;
+      const record = val as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        const prop = resolveJsonValue(record[key], key);
+        if (!isSerializableJsonValue(prop)) {
+          continue;
+        }
+        if (!first) {
+          await append(',');
+        }
+        first = false;
+        await append(JSON.stringify(key));
+        await append(':');
+        await writeValue(prop);
+      }
+      await append('}');
+      return;
+    }
+  };
+
+  try {
+    await writeValue(resolved);
+    await flush();
+    await new Promise<void>((resolve, reject) => {
+      stream.once('error', reject);
+      stream.end(() => resolve());
+    });
+    await fs.rename(tempPath, filePath);
+  } catch (err) {
+    stream.destroy();
+    await fs.unlink(tempPath).catch(() => undefined);
+    throw err;
+  }
+}
 
 @injectable()
 export class BreakpointPredictorCachedState<T> {
@@ -69,7 +194,7 @@ export class BreakpointPredictorCachedState<T> {
     this.value = value;
     if (this.path) {
       await fs.mkdir(path.dirname(this.path), { recursive: true });
-      await fs.writeFile(this.path, JSON.stringify(value));
+      await writeJsonToFile(this.path, value);
     }
   }
 }
