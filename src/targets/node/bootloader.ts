@@ -2,7 +2,7 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as inspector from 'inspector';
 import match from 'micromatch';
@@ -11,6 +11,7 @@ import { AutoAttachMode } from '../../common/contributionUtils';
 import { findOpenPortSync } from '../../common/findOpenPortSync';
 import { knownToolGlob, knownToolToken } from '../../common/knownTools';
 import { LogTag } from '../../common/logging';
+import { handoffToDeferredIpc } from './bootloader/deferredHandoff';
 import { BootloaderEnvironment, IAutoAttachInfo, IBootloaderInfo } from './bootloader/environment';
 import { checkAll } from './bootloader/filters';
 import { bootloaderLogger } from './bootloader/logger';
@@ -127,49 +128,22 @@ function inspectOrQueue(env: IBootloaderInfo, ownId: string): boolean {
   if (mode === Mode.Immediate) {
     spawnWatchdog(env.execPath || process.execPath, info);
   } else {
-    // The bootloader must call inspector.open() synchronously, which will block
-    // the event loop. Spawn the watchdog handoff in a new process to debug this.
-
-    /*
-    // Minified code is given in spawnSync:
-
-    const c: Socket = require('net').createConnection(process.env.NODE_INSPECTOR_IPC);
-    setTimeout(() => {
-      console.error('timeout');
-      process.exit(1);
-    }, 10000);
-    c.on('error', err => {
-      console.error(err);
-      process.exit(1);
-    });
-    c.on('connect', () => {
-      c.write(process.env.NODE_INSPECTOR_INFO, 'utf-8');
-      c.write(Buffer.from([0]));
-      c.on('data', c => {
-        console.error('read byte', c[0]);
-        process.exit(c[0]);
-      });
-    });
-    */
-
-    const { status, stderr } = spawnSync(
+    const handoff = handoffToDeferredIpc(
       env.execPath || process.execPath,
-      [
-        '-e',
-        `const c=require("net").createConnection(process.env.NODE_INSPECTOR_IPC);setTimeout(()=>{console.error("timeout"),process.exit(1)},10000),c.on("error",e=>{console.error(e),process.exit(1)}),c.on("connect",()=>{c.write(process.env.NODE_INSPECTOR_INFO,"utf-8"),c.write(Buffer.from([0])),c.on("data",e=>{console.error("read byte",e[0]),process.exit(e[0])})});`,
-      ],
-      {
-        env: {
-          NODE_SKIP_PLATFORM_CHECK: process.env.NODE_SKIP_PLATFORM_CHECK,
-          NODE_INSPECTOR_INFO: JSON.stringify(info),
-          NODE_INSPECTOR_IPC: env.inspectorIpc,
-          ELECTRON_RUN_AS_NODE: '1',
-        },
-      },
+      env.inspectorIpc,
+      info,
     );
 
-    if (status) {
-      console.error(stderr.toString());
+    if (handoff.status === 'unavailable') {
+      bootloaderLogger.info(LogTag.Runtime, 'Inspector IPC pipe unavailable, skipping auto attach');
+      if (!openedFromCli) {
+        inspector.close();
+      }
+      return false;
+    }
+
+    if (handoff.status === 'error') {
+      console.error(handoff.stderr);
       console.error(`Error activating auto attach, please report to https://aka.ms/js-dbg-issue`);
       return false; // some error status code
     }
