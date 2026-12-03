@@ -27,7 +27,8 @@ type PatternElem = string | RegExp;
 
 interface ITokensContext {
   elements: PatternElem[];
-  seen: Set<string>;
+  /** Bitmask of token indices each node was visited with. */
+  seen: Map<CacheTree<unknown>, number>;
 }
 
 export type FileProcessorFn<T> = (
@@ -52,6 +53,8 @@ export interface ITurboGlobStreamOptions<E> {
 
 const forwardSlashRe = /\//g;
 
+type IStatLike = Pick<Stats, 'mtimeMs' | 'isFile' | 'isDirectory'>;
+
 /**
  * A smart, cachable glob-stream-like implementation. Caches tree info in its
  * `CacheTree` and takes an extractor to pull and cache data from files.
@@ -60,7 +63,7 @@ export class TurboGlobStream<E> {
   /** Promise that resolves once globbing is done */
   public readonly done: Promise<void>;
 
-  private readonly stat = memoize((path: string) => fs.lstat(path));
+  private readonly stats = new Map<CacheTree<IGlobCached<E>>, Promise<IStatLike>>();
   private readonly readdir = memoize((path: string) => fs.readdir(path, { withFileTypes: true }));
   private readonly alreadyProcessedFiles = new Set<CacheTree<IGlobCached<E>>>();
 
@@ -98,6 +101,7 @@ export class TurboGlobStream<E> {
       expand: true,
     } as micromatch.Options) as IParsedMinimatch[];
 
+    const cwdEntry = CacheTree.getPath(opts.cache, opts.cwd);
     this.done = Promise.all(
       match.map(m => {
         const tokens: PatternElem[] = [];
@@ -131,9 +135,8 @@ export class TurboGlobStream<E> {
 
         // base case of starting with a **, normally handled by `getDirectoryReadDescends`
         const depths = tokens[0] === '**' ? [0, 1] : [0];
-        const cacheEntry = CacheTree.getPath(opts.cache, opts.cwd);
-        const ctx = { elements: tokens, seen: new Set<string>() };
-        return Promise.all(depths.map(d => this.readSomething(ctx, d, opts.cwd, [], cacheEntry)));
+        const ctx: ITokensContext = { elements: tokens, seen: new Map() };
+        return Promise.all(depths.map(d => this.readSomething(ctx, d, opts.cwd, [], cwdEntry)));
       }),
     ).then(() => undefined);
   }
@@ -155,16 +158,19 @@ export class TurboGlobStream<E> {
     }
 
     // Skip generic paths (we don't know if it's a file or not at this point)
-    // if we already visited that with the same token index state.
-    const seenKey = `${ti}:${path}`;
-    if (ctx.seen.has(seenKey)) {
-      return;
+    // if we already visited that with the same token index state. Patterns
+    // with more than 31 segments are unheard of, but just don't dedupe them.
+    if (ti < 31) {
+      const seen = ctx.seen.get(cache) || 0;
+      if (seen & (1 << ti)) {
+        return;
+      }
+      ctx.seen.set(cache, seen | (1 << ti));
     }
-    ctx.seen.add(seenKey);
 
-    let stat: Stats;
+    let stat: IStatLike;
     try {
-      stat = await this.stat(path);
+      stat = await this.stat(path, cache);
     } catch (error) {
       this.errorEmitter.fire({ path, error });
       return;
@@ -181,12 +187,15 @@ export class TurboGlobStream<E> {
       // children added or removed.
       if (cd.type === CachedType.Directory) {
         const todo: unknown[] = [];
-        const entries = Object.entries(cache.children);
-        const siblings = entries
-          .filter(([, e]) => e.data?.type !== CachedType.Directory)
-          .map(([n]) => n);
+        const siblings: string[] = [];
+        for (const name in cache.children) {
+          if (cache.children[name].data?.type !== CachedType.Directory) {
+            siblings.push(name);
+          }
+        }
 
-        for (const [name, child] of Object.entries(cache.children)) {
+        for (const name in cache.children) {
+          const child = cache.children[name];
           // for cached objects with a type, recurse normally. For ones without,
           // try to stat them first (may have been interrupted before they were finished)
           todo.push(
@@ -199,7 +208,7 @@ export class TurboGlobStream<E> {
                 siblings,
                 cache,
               )
-              : this.stat(path + '/' + name).then(
+              : this.stat(path + '/' + name, child).then(
                 stat =>
                   this.handleDirectoryEntry(
                     ctx,
@@ -232,6 +241,15 @@ export class TurboGlobStream<E> {
       this.alreadyProcessedFiles.add(cache);
       await this.handleFile(stat.mtimeMs, path, siblings, cache);
     }
+  }
+
+  private stat(path: string, node: CacheTree<IGlobCached<E>>) {
+    let stat = this.stats.get(node);
+    if (!stat) {
+      stat = fs.lstat(path);
+      this.stats.set(node, stat);
+    }
+    return stat;
   }
 
   private applyFilterToFile(name: string, path: string, parentCache: CacheTree<IGlobCached<E>>) {
