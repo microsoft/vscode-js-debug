@@ -43,8 +43,6 @@ export interface ITurboGlobStreamOptions<E> {
   ignore: readonly string[];
   /** Glob cwd */
   cwd: string;
-  /** Filters for child paths who should be processed and emitted. */
-  filter?: (path: string, previousData?: E) => boolean;
   /** Cache state, will be updated. */
   cache: CacheTree<IGlobCached<E>>;
   /** File to transform a path into extracted data emitted on onFile */
@@ -67,7 +65,6 @@ export class TurboGlobStream<E> {
   private readonly readdir = memoize((path: string) => fs.readdir(path, { withFileTypes: true }));
   private readonly alreadyProcessedFiles = new Set<CacheTree<IGlobCached<E>>>();
 
-  private readonly filter?: (path: string, previousData?: E) => boolean;
   private readonly ignore: ((path: string) => boolean)[];
   private readonly processor: FileProcessorFn<E>;
   private readonly fileEmitter = new EventEmitter<IGlobFile<E>>();
@@ -83,7 +80,6 @@ export class TurboGlobStream<E> {
 
   constructor(opts: ITurboGlobStreamOptions<E>) {
     this.processor = opts.fileProcessor;
-    this.filter = opts.filter;
 
     // ignore will get matched against the full file path, so ensure it's absolute
     this.ignore = opts.ignore.map(i =>
@@ -252,22 +248,6 @@ export class TurboGlobStream<E> {
     return stat;
   }
 
-  private applyFilterToFile(name: string, path: string, parentCache: CacheTree<IGlobCached<E>>) {
-    const child = parentCache.children[name];
-    if (this.alreadyProcessedFiles.has(child)) {
-      return false;
-    }
-
-    if (!this.filter) {
-      return true;
-    }
-
-    const data = child.data?.type === CachedType.File ? child.data.extracted : undefined;
-    CacheTree.touch(child);
-
-    return this.filter(path, data);
-  }
-
   /**
    * Called to recurse on a directory entry.
    * @param path Path of the directory containing `dirent`
@@ -287,13 +267,11 @@ export class TurboGlobStream<E> {
       return;
     }
 
-    // note: intentionally making the child before the filter check, so it
-    // exists in the tree even if this current glob filters it out
     if (!this.changed && !Object.prototype.hasOwnProperty.call(cache.children, dirent.name)) {
       this.changed = true;
     }
     const nextChild = CacheTree.getOrMakeChild(cache, dirent.name);
-    if (dirent.type === CachedType.File && !this.applyFilterToFile(dirent.name, nextPath, cache)) {
+    if (dirent.type === CachedType.File && this.alreadyProcessedFiles.has(nextChild)) {
       return;
     }
 

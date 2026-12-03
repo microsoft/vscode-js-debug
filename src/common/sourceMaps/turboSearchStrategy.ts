@@ -80,7 +80,6 @@ export class TurboSearchStrategy implements ISearchStrategy {
       ignore: glob.negations,
       cwd: glob.cwd,
       cache,
-      filter: opts.filter,
       fileProcessor: limitConcurrency(
         maxConcurrentFiles,
         (file, metadata) => discoverSourceMap(file, metadata).then(m => m && opts.processMap(m)),

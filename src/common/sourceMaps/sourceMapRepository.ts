@@ -40,11 +40,6 @@ export interface ISourcemapStreamOptions<T, R> {
   processMap: (child: DiscoveredSourceMap) => T | Promise<T>;
   /** Second step to handle a processed map. `data` may have been read from cache. */
   onProcessedMap: (data: T, file: { compiledPath: string; cacheKey: number }) => R | Promise<R>;
-  /**
-   * Optionally filter for processed files. Only files matching this pattern
-   * will have the mtime checked, and _may_ result in onProcessedMap calls.
-   */
-  filter?: (path: string, child?: T) => boolean;
   /** State cache. Passing it may speed things up. */
   cache?: ISearchStateCache<T | undefined>;
 }
