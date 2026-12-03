@@ -30,6 +30,8 @@
  *   --vscode DIR            VS Code dev checkout (default ../vscode)
  *   --chromePort / --mainPort / --userDataDir / --cacheDir / --timeout
  *   --noBuild               reuse an existing server bundle in outDir
+ *   --reuseServer           use one DAP server for all runs, like relaunching in
+ *                           the same VS Code window, instead of one per run
  *
  * Ports and the profile default to values different from launch.json so a
  * VS Code dev instance the user is running isn't disturbed. Only processes
@@ -69,6 +71,7 @@ const { values: args } = parseArgs({
     timeout: { type: 'string', default: '180000' },
     bp: { type: 'string', multiple: true },
     noBuild: { type: 'boolean', default: false },
+    reuseServer: { type: 'boolean', default: false },
   },
 });
 
@@ -453,6 +456,8 @@ function killOwned(rootPids: number[]) {
 
 const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+let sharedServer: Awaited<ReturnType<typeof startServer>> | undefined;
+
 async function startServer(runtime: string, logPath: string) {
   const serverJs = path.join(outDir, 'server', 'dapDebugServer.js');
   const exe = runtime === 'node' ? process.execPath : electronExe;
@@ -592,7 +597,10 @@ async function runOnce(
   };
 
   const serverStart = Date.now();
-  const server = await startServer(runtime, path.join(runDir, 'server.log'));
+  const server = args.reuseServer
+    ? (sharedServer ??= await startServer(runtime, path.join(outDir, 'server-shared.log')))
+    : await startServer(runtime, path.join(runDir, 'server.log'));
+  const serverPids = args.reuseServer ? [] : [server.cp.pid!];
   result.serverStartMs = Date.now() - serverStart;
 
   const ctx = new RunContext(result, scenario === 'bp' ? breakpoints : []);
@@ -697,6 +705,17 @@ async function runOnce(
       result.errors.push(`timed out after ${runTimeout}ms`);
     }
 
+    // The editor worker can start after extensions load, wait a bit for it.
+    const workerDeadline = Math.min(deadline, Date.now() + 15_000);
+    while (
+      Date.now() < workerDeadline
+      && !ctx.sessions.some(s =>
+        s.record.name === 'editorWorkerService' && s.record.launchResponse !== undefined
+      )
+    ) {
+      await delay(100);
+    }
+
     if (renderer) {
       result.rendererSessionStarted = renderer.record.started;
       result.rendererAttached = renderer.record.launchResponse;
@@ -744,11 +763,11 @@ async function runOnce(
       s.dap.close();
     }
 
-    const killed = killOwned([server.cp.pid!, ...ctx.extraPids]);
+    const killed = killOwned([...serverPids, ...ctx.extraPids]);
     result.leftoverKilled = killed.filter(p => p.pid !== server.cp.pid).length;
     await delay(1000);
     const after = listProcesses();
-    const remaining = ownedProcesses(after, [server.cp.pid!]);
+    const remaining = ownedProcesses(after, serverPids);
     if (remaining.length) {
       result.errors.push(
         `processes remaining after cleanup: ${remaining.map(p => p.pid).join(',')}`,
@@ -813,6 +832,12 @@ const columns: [string, (r: IRunResult) => number | undefined][] = [
   ['didStartWbPoll', r => r.didStartWorkbenchPolled],
   ['didLoadExts', r => r.didLoadExtensions],
   ['mainDidStartMain', r => r.mainMarks?.['code/didStartMain']],
+  ['editorWorker', r => {
+    const s = r.sessions.find(s => s.name === 'editorWorkerService');
+    return s?.launchResponse !== undefined && s.started !== undefined
+      ? s.launchResponse - s.started
+      : undefined;
+  }],
   ['stops', r => r.stops.length],
 ];
 
@@ -868,6 +893,9 @@ async function main() {
     }
   }
   fs.writeFileSync(path.join(outDir, `summary-${runtime}.json`), JSON.stringify(all, null, 2));
+  if (sharedServer) {
+    killOwned([sharedServer.cp.pid!]);
+  }
   console.log(`\nResults and trace logs in ${path.join(outDir, 'runs')}`);
 }
 
