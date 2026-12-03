@@ -6,6 +6,8 @@ import { join } from 'path';
 import { ILogger, LogTag } from '../../common/logging';
 import { KillBehavior } from '../../configuration';
 
+const taskkillProcessNotFound = 128;
+
 /**
  * Kills the tree of processes starting at the given parent ID.
  */
@@ -31,6 +33,11 @@ export function killTree(
       );
       return true;
     } catch (err) {
+      // the process already exited
+      if ((err as { status?: number }).status === taskkillProcessNotFound) {
+        return true;
+      }
+
       logger.error(LogTag.RuntimeException, 'Error running taskkill.exe', err);
       return false;
     }
