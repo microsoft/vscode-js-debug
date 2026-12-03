@@ -14,8 +14,9 @@ import { ILogger, LogTag } from '../logging';
 import { truthy } from '../objUtils';
 import { ISourcePathResolver } from '../sourcePathResolver';
 import { fileUrlToAbsolutePath, isDataUri } from '../urlUtils';
+import { skimSourceMapFileInWorker } from './fsWorkerPool';
 import { ISourceMapMetadata, ISourceMapSources, SourceMap } from './sourceMap';
-import { decodeDataUri, skimSourceMap, skimSourceMapFile } from './sourceMapSkim';
+import { decodeDataUri, skimSourceMap } from './sourceMapSkim';
 
 export const ISourceMapFactory = Symbol('ISourceMapFactory');
 
@@ -142,7 +143,7 @@ export class RootSourceMapFactory implements IRootSourceMapFactory {
       const { sourceMapUrl } = metadata;
       const absolutePath = fileUrlToAbsolutePath(sourceMapUrl);
       const skimmed = absolutePath
-        ? await skimSourceMapFile(this.pathResolve.rebaseRemoteToLocal(absolutePath))
+        ? await skimSourceMapFileInWorker(this.pathResolve.rebaseRemoteToLocal(absolutePath))
         : isDataUri(sourceMapUrl)
         ? skimSourceMap(decodeDataUri(sourceMapUrl))
         : undefined;

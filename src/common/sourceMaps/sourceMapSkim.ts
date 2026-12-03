@@ -2,7 +2,7 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
-import { promises as fs } from 'fs';
+import { closeSync, fstatSync, openSync, promises as fs, readSync } from 'fs';
 
 export interface ISkimmedSourceMap {
   /** Raw top-level `sourceRoot`, or '' if missing / not a string. */
@@ -662,22 +662,136 @@ const tailWindowSize = 64 * 1024;
 const streamChunkSize = 256 * 1024;
 
 /**
+ * A read request yielded by IO-agnostic file operations. The driver sends back
+ * the bytes read, which are shorter than `length` only at EOF.
+ */
+interface IReadRequest {
+  position: number;
+  length: number;
+  /**
+   * If true, the returned bytes are only used until the next read, so the
+   * driver may return a view of a shared buffer.
+   */
+  reuse: boolean;
+}
+
+/**
+ * A file operation written once and run by either the {@link runFileOp} or
+ * {@link runFileOpSync} driver. It receives the file size and yields reads.
+ */
+type FileOp<T> = Generator<IReadRequest, T, Buffer>;
+
+/** Shared read buffer for the sync driver, which can't be re-entered. */
+let syncBuffer = Buffer.allocUnsafe(0);
+/** Pool of read buffers for concurrent async operations. */
+const asyncBufferPool: Buffer[] = [];
+const maxPooledBuffers = 16;
+
+const growBuffer = (buf: Buffer | undefined, length: number) =>
+  buf && buf.length >= length
+    ? buf
+    : Buffer.allocUnsafe(Math.max(length, streamChunkSize + markerSpan));
+
+function readFullySync(fd: number, buf: Buffer, length: number, position: number) {
+  let read = 0;
+  while (read < length) {
+    const bytesRead = readSync(fd, buf, read, length - read, position + read);
+    if (bytesRead === 0) {
+      break;
+    }
+    read += bytesRead;
+  }
+  return read;
+}
+
+async function readFully(handle: fs.FileHandle, buf: Buffer, length: number, position: number) {
+  let read = 0;
+  while (read < length) {
+    const { bytesRead } = await handle.read(buf, read, length - read, position + read);
+    if (bytesRead === 0) {
+      break;
+    }
+    read += bytesRead;
+  }
+  return read;
+}
+
+/** Runs the file operation synchronously. Throws if the file can't be read. */
+function runFileOpSync<T>(path: string, op: (size: number) => FileOp<T>): T {
+  const fd = openSync(path, 'r');
+  try {
+    const gen = op(fstatSync(fd).size);
+    let next = gen.next();
+    while (!next.done) {
+      const { position, length, reuse } = next.value;
+      let buf: Buffer;
+      if (reuse) {
+        syncBuffer = growBuffer(syncBuffer, length);
+        buf = syncBuffer;
+      } else {
+        buf = Buffer.allocUnsafe(length);
+      }
+      const read = readFullySync(fd, buf, length, position);
+      next = gen.next(buf.subarray(0, read));
+    }
+    return next.value;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Runs the file operation asynchronously. Rejects if the file can't be read. */
+async function runFileOp<T>(path: string, op: (size: number) => FileOp<T>): Promise<T> {
+  const handle = await fs.open(path, 'r');
+  let shared = asyncBufferPool.pop();
+  try {
+    const gen = op((await handle.stat()).size);
+    let next = gen.next();
+    while (!next.done) {
+      const { position, length, reuse } = next.value;
+      let buf: Buffer;
+      if (reuse) {
+        shared = growBuffer(shared, length);
+        buf = shared;
+      } else {
+        buf = Buffer.allocUnsafe(length);
+      }
+      const read = await readFully(handle, buf, length, position);
+      next = gen.next(buf.subarray(0, read));
+    }
+    return next.value;
+  } finally {
+    if (shared && asyncBufferPool.length < maxPooledBuffers) {
+      asyncBufferPool.push(shared);
+    }
+    await handle.close();
+  }
+}
+
+function* skimSourceMapFileOp(): FileOp<ISkimmedSourceMap | undefined> {
+  const parser = new SkimParser();
+  let position = 0;
+  while (true) {
+    const buf: Buffer = yield { position, length: streamChunkSize, reuse: true };
+    if (!buf.length) {
+      return parser.end();
+    }
+    parser.write(buf);
+    position += buf.length;
+  }
+}
+
+/**
  * Skims the sourcemap file at the given path, reading it in chunks into a
  * reused buffer.
  */
 export function skimSourceMapFile(path: string): Promise<ISkimmedSourceMap | undefined> {
-  return withFile(path, async handle => {
-    const parser = new SkimParser();
-    const buf = Buffer.allocUnsafe(streamChunkSize);
-    while (true) {
-      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
-      if (!bytesRead) {
-        break;
-      }
-      parser.write(buf.subarray(0, bytesRead));
-    }
-    return parser.end();
-  });
+  return runFileOp(path, skimSourceMapFileOp);
+}
+
+/** Synchronous version of {@link skimSourceMapFile}. */
+export function skimSourceMapFileSync(path: string): ISkimmedSourceMap | undefined {
+  return runFileOpSync(path, skimSourceMapFileOp);
 }
 
 const sourceMappingUrlName = Buffer.from('sourceMappingURL');
@@ -735,60 +849,47 @@ export function parseSourceMappingUrlFromBuffer(buf: Buffer): string | undefined
   return r.conclusive ? buf.toString('utf8', r.start, r.end).trim() : undefined;
 }
 
-async function readAt(
-  handle: fs.FileHandle,
-  position: number,
-  length: number,
-  buf = Buffer.allocUnsafe(length),
-) {
-  let read = 0;
-  while (read < length) {
-    const { bytesRead } = await handle.read(buf, read, length - read, position + read);
-    if (bytesRead === 0) {
-      break;
-    }
-    read += bytesRead;
-  }
-  return read === length ? buf : buf.subarray(0, read);
-}
-
 /**
- * Yields chunks of the file from `start` until the next newline or EOF. If
- * `reuse` is set, yielded chunks are only valid until the next iteration.
+ * Reads the file from `start` until the next newline or EOF, calling
+ * `onChunk` with each chunk. If `reuse` is set, chunks are only valid
+ * during the callback.
  */
-async function* readLineChunks(handle: fs.FileHandle, start: number, size: number, reuse = false) {
-  const shared = reuse
-    ? Buffer.allocUnsafe(Math.max(0, Math.min(streamChunkSize, size - start)))
-    : undefined;
-  let pos = start;
-  while (pos < size) {
-    const length = Math.min(streamChunkSize, size - pos);
-    const buf = await readAt(handle, pos, length, shared?.subarray(0, length));
+function* readLineOp(
+  start: number,
+  size: number,
+  reuse: boolean,
+  onChunk: (chunk: Buffer) => void,
+): FileOp<void> {
+  let position = start;
+  while (position < size) {
+    const length = Math.min(streamChunkSize, size - position);
+    const buf: Buffer = yield { position, length, reuse };
     if (!buf.length) {
       return;
     }
     const nl = buf.indexOf(Ch.LF);
     if (nl !== -1) {
-      yield buf.subarray(0, nl);
+      onChunk(buf.subarray(0, nl));
       return;
     }
-    yield buf;
-    pos += buf.length;
+    onChunk(buf);
+    position += buf.length;
   }
 }
 
-async function readLine(handle: fs.FileHandle, start: number, size: number) {
+function* readLineBytesOp(start: number, size: number): FileOp<Buffer> {
   const parts: Buffer[] = [];
-  for await (const chunk of readLineChunks(handle, start, size)) {
-    parts.push(chunk);
-  }
+  yield* readLineOp(start, size, false, chunk => parts.push(chunk));
   return Buffer.concat(parts);
 }
 
 interface ILocatedUrl {
   /** File offset of the raw URL value (the byte after `=`). */
   start: number;
-  /** Raw bytes of the value up to the newline, if they were already read. */
+  /**
+   * Raw bytes of the value up to the newline, if they were already read.
+   * Only valid until the next read.
+   */
   bytes?: Buffer;
 }
 
@@ -797,12 +898,9 @@ interface ILocatedUrl {
  * semantics as `parseSourceMappingUrl`. Reads the tail of the file first, then
  * scans backwards in windows, so the whole file is never held in memory.
  */
-async function locateSourceMappingUrl(
-  handle: fs.FileHandle,
-  size: number,
-): Promise<ILocatedUrl | undefined> {
+function* locateSourceMappingUrlOp(size: number): FileOp<ILocatedUrl | undefined> {
   const tailStart = Math.max(0, size - tailWindowSize);
-  const tail = await readAt(handle, tailStart, size - tailStart);
+  const tail: Buffer = yield { position: tailStart, length: size - tailStart, reuse: true };
   const r = findSourceMappingUrlRange(tail);
   if (r.conclusive) {
     return { start: tailStart + r.start, bytes: tail.subarray(r.start, r.end) };
@@ -815,7 +913,11 @@ async function locateSourceMappingUrl(
   while (nextStart > 0) {
     const windowStart = Math.max(0, nextStart - streamChunkSize);
     const windowEnd = Math.min(size, nextStart + markerSpan);
-    const buf = await readAt(handle, windowStart, windowEnd - windowStart);
+    const buf: Buffer = yield {
+      position: windowStart,
+      length: windowEnd - windowStart,
+      reuse: true,
+    };
     const fileEndInWindow = windowStart + buf.length === size ? buf.length : Infinity;
 
     let pos = buf.length;
@@ -855,14 +957,13 @@ async function locateSourceMappingUrl(
   return undefined;
 }
 
-async function withFile<T>(path: string, fn: (handle: fs.FileHandle, size: number) => Promise<T>) {
-  const handle = await fs.open(path, 'r');
-  try {
-    const { size } = await handle.stat();
-    return await fn(handle, size);
-  } finally {
-    await handle.close();
+function* readSourceMappingUrlOp(size: number): FileOp<string | undefined> {
+  const loc = yield* locateSourceMappingUrlOp(size);
+  if (!loc) {
+    return undefined;
   }
+  const bytes = loc.bytes ?? (yield* readLineBytesOp(loc.start, size));
+  return bytes.toString('utf8').trim();
 }
 
 /**
@@ -871,14 +972,12 @@ async function withFile<T>(path: string, fn: (handle: fs.FileHandle, size: numbe
  * `parseSourceMappingUrl(await readFile(path, 'utf8'))`.
  */
 export function readSourceMappingUrl(path: string): Promise<string | undefined> {
-  return withFile(path, async (handle, size) => {
-    const loc = await locateSourceMappingUrl(handle, size);
-    if (!loc) {
-      return undefined;
-    }
-    const bytes = loc.bytes ?? (await readLine(handle, loc.start, size));
-    return bytes.toString('utf8').trim();
-  });
+  return runFileOp(path, readSourceMappingUrlOp);
+}
+
+/** Synchronous version of {@link readSourceMappingUrl}. */
+export function readSourceMappingUrlSync(path: string): string | undefined {
+  return runFileOpSync(path, readSourceMappingUrlOp);
 }
 
 const isDataUri = (s: string) => s.startsWith('data:');
@@ -961,18 +1060,80 @@ export class Base64StreamDecoder {
   }
 }
 
-export type CompiledFileSourceMap =
+/**
+ * Result of {@link skimCompiledFileSync}. Structured-cloneable, so it can be
+ * posted from a worker thread.
+ */
+export type SerializableCompiledFileSourceMap =
   | { inline: false; url: string }
   | {
     inline: true;
     /** Skimmed inline map, or undefined if it's an index map that needs a full parse. */
     skimmed: ISkimmedSourceMap | undefined;
+  };
+
+export type CompiledFileSourceMap =
+  | Extract<SerializableCompiledFileSourceMap, { inline: false }>
+  | (Extract<SerializableCompiledFileSourceMap, { inline: true }> & {
     /** Reads the full data URI, for when a full parse of the map is needed. */
     readUrl(): Promise<string | undefined>;
-  };
+  });
 
 /** Max bytes of the data URI header (`data:...,`) to look at before giving up on streaming. */
 const maxDataUriHeader = 1024;
+
+const compiledFromUrl = (url: string): SerializableCompiledFileSourceMap =>
+  isDataUri(url)
+    ? { inline: true, skimmed: skimSourceMap(decodeDataUri(url)) }
+    : { inline: false, url };
+
+function* skimCompiledFileOp(size: number): FileOp<SerializableCompiledFileSourceMap | undefined> {
+  const loc = yield* locateSourceMappingUrlOp(size);
+  if (!loc) {
+    return undefined;
+  }
+  if (loc.bytes) {
+    return compiledFromUrl(loc.bytes.toString('utf8').trim());
+  }
+
+  const headBytes: Buffer = yield {
+    position: loc.start,
+    length: Math.min(maxDataUriHeader, size - loc.start),
+    reuse: true,
+  };
+  const head = headBytes.toString('utf8');
+  const trimmed = head.trimStart();
+  const leading = head.slice(0, head.length - trimmed.length);
+  const comma = trimmed.indexOf(',');
+  const header = comma === -1 ? '' : trimmed.slice(0, comma + 1);
+  if (
+    !isDataUri(trimmed) || comma === -1 || leading.includes('\n')
+    || !/^[\x20-\x7e]*$/.test(header)
+    || !isBase64Meta(header.slice(5, -1))
+  ) {
+    return compiledFromUrl((yield* readLineBytesOp(loc.start, size)).toString('utf8').trim());
+  }
+
+  const payloadStart = loc.start + Buffer.byteLength(leading) + header.length;
+  const parser = new SkimParser();
+  const decoder = new Base64StreamDecoder();
+  try {
+    yield* readLineOp(payloadStart, size, true, chunk => {
+      const bytes = decoder.push(chunk);
+      if (bytes) {
+        parser.write(bytes);
+      }
+    });
+    parser.write(decoder.end());
+  } catch (e) {
+    if (e instanceof Base64Bail) {
+      return compiledFromUrl((yield* readLineBytesOp(loc.start, size)).toString('utf8').trim());
+    }
+    throw e;
+  }
+
+  return { inline: true, skimmed: parser.end() };
+}
 
 /**
  * Finds the sourceMappingURL of the compiled file at `path` (with the same
@@ -981,57 +1142,16 @@ const maxDataUriHeader = 1024;
  * Returns undefined if there's no sourceMappingURL. Rejects if the file can't
  * be read or the inline map is malformed.
  */
-export function skimCompiledFile(path: string): Promise<CompiledFileSourceMap | undefined> {
-  const readUrl = () => readSourceMappingUrl(path);
-  const fromUrl = (url: string): CompiledFileSourceMap =>
-    isDataUri(url)
-      ? { inline: true, skimmed: skimSourceMap(decodeDataUri(url)), readUrl }
-      : { inline: false, url };
+export async function skimCompiledFile(path: string): Promise<CompiledFileSourceMap | undefined> {
+  const result = await runFileOp(path, skimCompiledFileOp);
+  return result?.inline ? { ...result, readUrl: () => readSourceMappingUrl(path) } : result;
+}
 
-  return withFile(path, async (handle, size) => {
-    const loc = await locateSourceMappingUrl(handle, size);
-    if (!loc) {
-      return undefined;
-    }
-    if (loc.bytes) {
-      return fromUrl(loc.bytes.toString('utf8').trim());
-    }
-
-    const materialize = async () =>
-      fromUrl((await readLine(handle, loc.start, size)).toString('utf8').trim());
-
-    const head = (await readAt(handle, loc.start, Math.min(maxDataUriHeader, size - loc.start)))
-      .toString('utf8');
-    const trimmed = head.trimStart();
-    const leading = head.slice(0, head.length - trimmed.length);
-    const comma = trimmed.indexOf(',');
-    const header = comma === -1 ? '' : trimmed.slice(0, comma + 1);
-    if (
-      !isDataUri(trimmed) || comma === -1 || leading.includes('\n')
-      || !/^[\x20-\x7e]*$/.test(header)
-      || !isBase64Meta(header.slice(5, -1))
-    ) {
-      return materialize();
-    }
-
-    const payloadStart = loc.start + Buffer.byteLength(leading) + header.length;
-    const parser = new SkimParser();
-    const decoder = new Base64StreamDecoder();
-    try {
-      for await (const chunk of readLineChunks(handle, payloadStart, size, true)) {
-        const bytes = decoder.push(chunk);
-        if (bytes) {
-          parser.write(bytes);
-        }
-      }
-      parser.write(decoder.end());
-    } catch (e) {
-      if (e instanceof Base64Bail) {
-        return materialize();
-      }
-      throw e;
-    }
-
-    return { inline: true, skimmed: parser.end(), readUrl };
-  });
+/**
+ * Synchronous version of {@link skimCompiledFile}, for use in worker threads.
+ * Reads go into a shared module-level buffer. Throws if the file can't be read
+ * or the inline map is malformed.
+ */
+export function skimCompiledFileSync(path: string): SerializableCompiledFileSourceMap | undefined {
+  return runFileOpSync(path, skimCompiledFileOp);
 }

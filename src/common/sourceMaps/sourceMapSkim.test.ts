@@ -13,11 +13,28 @@ import {
   decodeDataUri,
   parseSourceMappingUrlFromBuffer,
   readSourceMappingUrl,
+  readSourceMappingUrlSync,
+  SerializableCompiledFileSourceMap,
   skimCompiledFile,
+  skimCompiledFileSync,
   skimSourceMap,
   skimSourceMapFile,
+  skimSourceMapFileSync,
   skimSourceMapStream,
 } from './sourceMapSkim';
+
+/** Runs file-based tests through both the async and sync IO drivers. */
+const drivers = [
+  { name: 'async', skimSourceMapFile, readSourceMappingUrl, skimCompiledFile },
+  {
+    name: 'sync',
+    skimSourceMapFile: async (p: string) => skimSourceMapFileSync(p),
+    readSourceMappingUrl: async (p: string) => readSourceMappingUrlSync(p),
+    skimCompiledFile: async (p: string) => skimCompiledFileSync(p),
+  },
+];
+
+const rejects = (p: Promise<unknown>) => p.then(() => false, () => true);
 
 /** Inputs passed to `skim`, re-run later through every chunking. */
 const fixtures: string[] = [];
@@ -339,32 +356,35 @@ describe('sourceMapSkim', () => {
     const dir = getTestDir();
     after(() => fs.rm(dir, { recursive: true, force: true }));
 
-    it('skims a large map from disk', async () => {
+    const path = join(dir, 'large.js.map');
+    const map = {
+      version: 3,
+      sourcesContent: Array.from({ length: 50 }, (_, i) => `"\\${'x'.repeat(10_000 + i)}é`),
+      mappings: 'AAAA;'.repeat(100_000),
+      sources: Array.from({ length: 50 }, (_, i) => `src/日本${i}.ts`),
+      sourceRoot: 'root/',
+    };
+
+    before(async () => {
       await fs.mkdir(dir, { recursive: true });
-      const path = join(dir, 'large.js.map');
-      const map = {
-        version: 3,
-        sourcesContent: Array.from({ length: 50 }, (_, i) => `"\\${'x'.repeat(10_000 + i)}é`),
-        mappings: 'AAAA;'.repeat(100_000),
-        sources: Array.from({ length: 50 }, (_, i) => `src/日本${i}.ts`),
-        sourceRoot: 'root/',
-      };
       await fs.writeFile(path, '\ufeff' + JSON.stringify(map));
-      expect(await skimSourceMapFile(path)).to.deep.equal({
-        sourceRoot: 'root/',
-        sources: map.sources,
-      });
     });
 
-    it('rejects for missing files', async () => {
-      let threw = false;
-      try {
-        await skimSourceMapFile(join(dir, 'does-not-exist.map'));
-      } catch {
-        threw = true;
-      }
-      expect(threw).to.be.true;
-    });
+    for (const driver of drivers) {
+      describe(driver.name, () => {
+        it('skims a large map from disk', async () => {
+          expect(await driver.skimSourceMapFile(path)).to.deep.equal({
+            sourceRoot: 'root/',
+            sources: map.sources,
+          });
+        });
+
+        it('rejects for missing files', async () => {
+          expect(await rejects(driver.skimSourceMapFile(join(dir, 'does-not-exist.map')))).to.be
+            .true;
+        });
+      });
+    }
   });
 
   describe('Base64StreamDecoder', () => {
@@ -490,27 +510,34 @@ describe('sourceMapSkim', () => {
 
     after(() => fs.rm(dir, { recursive: true, force: true }));
 
-    for (const name of Object.keys(files)) {
-      it(name, async () => {
-        const path = join(dir, name);
-        expect(await readSourceMappingUrl(path)).to.equal(
-          parseSourceMappingUrl(await fs.readFile(path, 'utf8')),
-        );
+    for (const driver of drivers) {
+      describe(driver.name, () => {
+        for (const name of Object.keys(files)) {
+          it(name, async () => {
+            const path = join(dir, name);
+            expect(await driver.readSourceMappingUrl(path)).to.equal(
+              parseSourceMappingUrl(await fs.readFile(path, 'utf8')),
+            );
+          });
+        }
+
+        it('returns inline data URIs', async () => {
+          expect(await driver.readSourceMappingUrl(join(dir, 'bigInline.js'))).to.equal(
+            bigInline,
+          );
+        });
+
+        it('rejects for missing files', async () => {
+          expect(await rejects(driver.readSourceMappingUrl(join(dir, 'does-not-exist.js')))).to
+            .be.true;
+        });
       });
     }
 
-    it('returns inline data URIs', async () => {
-      expect(await readSourceMappingUrl(join(dir, 'bigInline.js'))).to.equal(bigInline);
-    });
-
-    it('rejects for missing files', async () => {
-      let threw = false;
-      try {
-        await readSourceMappingUrl(join(dir, 'does-not-exist.js'));
-      } catch {
-        threw = true;
-      }
-      expect(threw).to.be.true;
+    it('gives the same results for concurrent async calls', async () => {
+      const names = Object.keys(files);
+      const concurrent = await Promise.all(names.map(n => readSourceMappingUrl(join(dir, n))));
+      expect(concurrent).to.deep.equal(names.map(n => readSourceMappingUrlSync(join(dir, n))));
     });
   });
 
@@ -574,31 +601,81 @@ describe('sourceMapSkim', () => {
 
     after(() => fs.rm(dir, { recursive: true, force: true }));
 
-    for (const name of Object.keys(files)) {
-      it(name, async () => {
-        const path = join(dir, name);
-        const url = parseSourceMappingUrl(await fs.readFile(path, 'utf8'));
-        const actual = await skimCompiledFile(path).then(value => ({ value }), () => 'throws');
+    for (const driver of drivers) {
+      describe(driver.name, () => {
+        for (const name of Object.keys(files)) {
+          it(name, async () => {
+            const path = join(dir, name);
+            const url = parseSourceMappingUrl(await fs.readFile(path, 'utf8'));
+            const actual = await driver.skimCompiledFile(path).then(
+              value => ({ value }),
+              () => 'throws',
+            );
 
-        if (url === undefined) {
-          expect(actual).to.deep.equal({ value: undefined });
-        } else if (!url.startsWith('data:')) {
-          expect(actual).to.deep.equal({ value: { inline: false, url } });
-        } else {
-          const expected = settle(() => skimSourceMap(decodeDataUri(url)));
-          if (expected === 'throws') {
-            expect(actual).to.equal('throws');
-          } else {
-            const value = (actual as { value: CompiledFileSourceMap }).value;
-            if (!value.inline) {
-              throw new Error('expected inline');
+            if (url === undefined) {
+              expect(actual).to.deep.equal({ value: undefined });
+            } else if (!url.startsWith('data:')) {
+              expect(actual).to.deep.equal({ value: { inline: false, url } });
+            } else {
+              const expected = settle(() => skimSourceMap(decodeDataUri(url)));
+              if (expected === 'throws') {
+                expect(actual).to.equal('throws');
+              } else {
+                const value = (actual as { value: SerializableCompiledFileSourceMap }).value;
+                if (!value.inline) {
+                  throw new Error('expected inline');
+                }
+                expect(value.skimmed).to.deep.equal(expected.value);
+                if ('readUrl' in value) {
+                  expect(await (value as CompiledFileSourceMap & { inline: true }).readUrl()).to
+                    .equal(url);
+                }
+              }
             }
-            expect(value.skimmed).to.deep.equal(expected.value);
-            expect(await value.readUrl()).to.equal(url);
-          }
+          });
         }
+
+        it('rejects for missing files', async () => {
+          expect(await rejects(driver.skimCompiledFile(join(dir, 'does-not-exist.js')))).to.be
+            .true;
+        });
       });
     }
+
+    it('returns structured-cloneable results from the sync variant', () => {
+      for (const name of ['url.js', 'bigInline.js', 'bigInlineIndex.js']) {
+        const result = skimCompiledFileSync(join(dir, name));
+        expect(structuredClone(result)).to.deep.equal(result);
+      }
+    });
+
+    it('does not share buffers between sync results', () => {
+      const first = skimCompiledFileSync(join(dir, 'bigInline.js'));
+      const copy = structuredClone(first);
+      for (const name of Object.keys(files)) {
+        settle(() => skimCompiledFileSync(join(dir, name)));
+      }
+      expect(first).to.deep.equal(copy);
+    });
+
+    it('throws synchronously for missing files', () => {
+      expect(() => skimCompiledFileSync(join(dir, 'does-not-exist.js'))).to.throw();
+    });
+
+    it('gives the same results for concurrent async calls', async () => {
+      const names = Object.keys(files);
+      const strip = (r: CompiledFileSourceMap | undefined) =>
+        r?.inline ? { inline: true, skimmed: r.skimmed } : r;
+      const concurrent = await Promise.all(
+        names.map(n => skimCompiledFile(join(dir, n)).then(strip, () => 'throws')),
+      );
+      expect(concurrent).to.deep.equal(
+        names.map(n => {
+          const r = settle(() => skimCompiledFileSync(join(dir, n)));
+          return r === 'throws' ? r : r.value;
+        }),
+      );
+    });
 
     it('skims inline maps', async () => {
       expect(await skimCompiledFile(join(dir, 'bigInline.js'))).to.deep.include({

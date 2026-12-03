@@ -6,7 +6,8 @@ import { basename } from 'path';
 import { FileGlobList } from '../fileGlobList';
 import { absolutePathToFileUrl, completeUrl, isDataUri } from '../urlUtils';
 import { CacheTree } from './cacheTree';
-import { ISkimmedSourceMap, skimCompiledFile } from './sourceMapSkim';
+import { skimCompiledFileInWorker } from './fsWorkerPool';
+import { ISkimmedSourceMap } from './sourceMapSkim';
 import { IGlobCached } from './turboGlobStream';
 
 /**
@@ -109,7 +110,7 @@ export const discoverSourceMap = async (
   if (metadata.siblings.includes(maybeSibling)) {
     sourceMapUrl = maybeSibling;
   } else {
-    const found = await skimCompiledFile(compiledPath);
+    const found = await skimCompiledFileInWorker(compiledPath);
     if (!found) {
       return;
     }
