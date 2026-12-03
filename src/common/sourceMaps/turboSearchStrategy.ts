@@ -8,15 +8,15 @@ import { FileGlobList, IExplodedGlob } from '../fileGlobList';
 import { ILogger, LogTag } from '../logging';
 import { truthy } from '../objUtils';
 import { fixDriveLetterAndSlashes } from '../pathUtils';
+import { limitConcurrency } from '../promiseUtil';
 import { CacheTree } from './cacheTree';
-import {
-  createMetadataForFile,
-  ISearchStrategy,
-  ISourcemapStreamOptions,
-} from './sourceMapRepository';
+import { discoverSourceMap, ISearchStrategy, ISourcemapStreamOptions } from './sourceMapRepository';
 import { IGlobCached, TurboGlobStream } from './turboGlobStream';
 
 type CachedType<T> = CacheTree<IGlobCached<T>>;
+
+/** Limit on concurrently processed files, to avoid EMFILE errors in large workspaces. */
+const maxConcurrentFiles = 64;
 
 /**
  * A search strategy that leverages knowledge about the cache to avoid
@@ -81,8 +81,10 @@ export class TurboSearchStrategy implements ISearchStrategy {
       cwd: glob.cwd,
       cache,
       filter: opts.filter,
-      fileProcessor: (file, metadata) =>
-        createMetadataForFile(file, metadata).then(m => m && opts.processMap(m)),
+      fileProcessor: limitConcurrency(
+        maxConcurrentFiles,
+        (file, metadata) => discoverSourceMap(file, metadata).then(m => m && opts.processMap(m)),
+      ),
     });
 
     tgs.onError(({ path, error }) => {

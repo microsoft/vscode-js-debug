@@ -8,7 +8,6 @@ import { IFsUtils } from '../../common/fsUtils';
 import { ILogger } from '../../common/logging';
 import { nodeInternalsToken } from '../../common/node15Internal';
 import { fixDriveLetter, fixDriveLetterAndSlashes, properResolve } from '../../common/pathUtils';
-import { SourceMap } from '../../common/sourceMaps/sourceMap';
 import {
   getComputedSourceRoot,
   getFullSourceEntry,
@@ -149,7 +148,11 @@ export class NodeSourcePathResolver extends SourcePathResolverBase<IOptions> {
     );
   }
 
-  private async sourceMapSourceToAbsolute(url: string, map: SourceMap, wasMapped: boolean) {
+  private async sourceMapSourceToAbsolute(
+    url: string,
+    map: Required<IUrlResolution>['map'],
+    wasMapped: boolean,
+  ) {
     if (!this.shouldResolveSourceMap(map.metadata)) {
       return undefined;
     }

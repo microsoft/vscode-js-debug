@@ -53,10 +53,12 @@ describe('ISourceMapRepository', () => {
           const result = await r.streamChildrenWithSourcemaps<TReturn, TReturn>({
             files: list,
             processMap: async m => {
-              const { cacheKey, ...rest } = m;
-              expect(cacheKey).to.be.within(Date.now() - 60 * 1000, Date.now() + 1000);
-              rest.compiledPath = fixDriveLetterAndSlashes(rest.compiledPath);
-              return rest;
+              expect(m.cacheKey).to.be.within(Date.now() - 60 * 1000, Date.now() + 1000);
+              expect(m.inline).to.be.false;
+              return {
+                compiledPath: fixDriveLetterAndSlashes(m.compiledPath),
+                sourceMapUrl: m.inline ? '' : m.sourceMapUrl,
+              };
             },
             onProcessedMap: r => r,
           });

@@ -4,11 +4,9 @@
 
 import { basename } from 'path';
 import { FileGlobList } from '../fileGlobList';
-import { readfile } from '../fsUtils';
-import { parseSourceMappingUrl } from '../sourceUtils';
 import { absolutePathToFileUrl, completeUrl, isDataUri } from '../urlUtils';
 import { CacheTree } from './cacheTree';
-import { ISourceMapMetadata } from './sourceMap';
+import { ISkimmedSourceMap, skimCompiledFile } from './sourceMapSkim';
 import { IGlobCached } from './turboGlobStream';
 
 /**
@@ -38,7 +36,7 @@ export interface ISourcemapStreamOptions<T, R> {
   /** List of files to find. */
   files: FileGlobList;
   /** First search for processing source map data from disk. */
-  processMap: (child: Required<ISourceMapMetadata>) => T | Promise<T>;
+  processMap: (child: DiscoveredSourceMap) => T | Promise<T>;
   /** Second step to handle a processed map. `data` may have been read from cache. */
   onProcessedMap: (data: T, file: { compiledPath: string; cacheKey: number }) => R | Promise<R>;
   /**
@@ -73,47 +71,64 @@ export interface ISearchStrategy {
 }
 
 /**
- * Generates source map metadata from a path on disk and file contents.
- * @param compiledPath -- Absolute path of the .js file on disk
- * @param fileContents -- Read contents of the file
+ * A sourcemap discovered for a compiled file on disk.
  */
-export const createMetadataForFile = async (
+export type DiscoveredSourceMap =
+  & {
+    /** Absolute path of the compiled file. */
+    compiledPath: string;
+    /** mtime of the compiled file. */
+    cacheKey: number;
+  }
+  & (
+    | {
+      inline: false;
+      /** file:// URL of the sourcemap. */
+      sourceMapUrl: string;
+    }
+    | {
+      inline: true;
+      /** Skimmed inline map, or undefined if it needs a full parse. */
+      skimmed: ISkimmedSourceMap | undefined;
+      /** Reads the full data URI of the map. */
+      readUrl(): Promise<string | undefined>;
+    }
+  );
+
+/**
+ * Finds the sourcemap for a compiled file on disk. Inline sourcemaps are
+ * skimmed as they're read, without loading the whole file into memory.
+ * @param compiledPath -- Absolute path of the .js file on disk
+ */
+export const discoverSourceMap = async (
   compiledPath: string,
   metadata: { siblings: readonly string[]; mtime: number },
-  fileContents?: string,
-): Promise<Required<ISourceMapMetadata> | undefined> => {
-  let sourceMapUrl;
-  const compiledFileName = basename(compiledPath);
-  const maybeSibling = `${compiledFileName}.map`;
+): Promise<DiscoveredSourceMap | undefined> => {
+  let sourceMapUrl: string | undefined;
+  const maybeSibling = `${basename(compiledPath)}.map`;
   if (metadata.siblings.includes(maybeSibling)) {
     sourceMapUrl = maybeSibling;
-  }
-  if (!sourceMapUrl) {
-    if (typeof fileContents === 'undefined') {
-      fileContents = await readfile(compiledPath);
+  } else {
+    const found = await skimCompiledFile(compiledPath);
+    if (!found) {
+      return;
     }
-    sourceMapUrl = parseSourceMappingUrl(fileContents);
+
+    if (found.inline) {
+      return { compiledPath, cacheKey: metadata.mtime, ...found };
+    }
+
+    sourceMapUrl = found.url;
   }
-  if (!sourceMapUrl) {
+
+  if (isDataUri(sourceMapUrl)) {
+    return; // unreachable in practice, data URIs are always 'inline'
+  }
+
+  sourceMapUrl = completeUrl(absolutePathToFileUrl(compiledPath), sourceMapUrl);
+  if (!sourceMapUrl?.startsWith('file://')) {
     return;
   }
 
-  const smIsDataUri = isDataUri(sourceMapUrl);
-  if (!smIsDataUri) {
-    sourceMapUrl = completeUrl(absolutePathToFileUrl(compiledPath), sourceMapUrl);
-  }
-
-  if (!sourceMapUrl) {
-    return;
-  }
-
-  if (!sourceMapUrl.startsWith('data:') && !sourceMapUrl.startsWith('file://')) {
-    return;
-  }
-
-  return {
-    compiledPath,
-    sourceMapUrl,
-    cacheKey: metadata.mtime,
-  };
+  return { compiledPath, cacheKey: metadata.mtime, inline: false, sourceMapUrl };
 };

@@ -2,7 +2,7 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
-import { ISourceMapMetadata, SourceMap } from './sourceMaps/sourceMap';
+import { ISourceMapMetadata, ISourceMapSources } from './sourceMaps/sourceMap';
 
 /**
  * Request to resolve a URL to an absolute path.
@@ -16,7 +16,7 @@ export interface IUrlResolution {
   /**
    * The sourcemap the URL is being resolved from, if any.
    */
-  map?: SourceMap;
+  map?: Pick<ISourceMapSources, 'metadata' | 'sourceRoot'>;
 }
 
 export const ISourcePathResolver = Symbol('ISourcePathResolver');

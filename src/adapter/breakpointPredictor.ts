@@ -2,18 +2,26 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
-import { promises as fs } from 'fs';
 import { inject, injectable } from 'inversify';
 import { Event } from 'vscode';
 import { EventEmitter } from '../common/events';
 import { OutFiles } from '../common/fileGlobList';
 import { ILogger, LogTag } from '../common/logging';
 import { fixDriveLetterAndSlashes } from '../common/pathUtils';
-import { ISourceMapMetadata } from '../common/sourceMaps/sourceMap';
+import {
+  inlineSourceMapUrl,
+  ISourceMapMetadata,
+  ISourceMapSources,
+} from '../common/sourceMaps/sourceMap';
 import { ISourceMapFactory } from '../common/sourceMaps/sourceMapFactory';
-import { ISearchStrategy, ISourcemapStreamOptions } from '../common/sourceMaps/sourceMapRepository';
+import {
+  DiscoveredSourceMap,
+  ISearchStrategy,
+  ISourcemapStreamOptions,
+} from '../common/sourceMaps/sourceMapRepository';
+import { readSourceMappingUrl } from '../common/sourceMaps/sourceMapSkim';
 import { ISourcePathResolver } from '../common/sourcePathResolver';
-import { getOptimalCompiledPosition, parseSourceMappingUrl } from '../common/sourceUtils';
+import { getOptimalCompiledPosition } from '../common/sourceUtils';
 import * as urlUtils from '../common/urlUtils';
 import Dap from '../dap/api';
 import { logPerf } from '../telemetry/performance';
@@ -68,10 +76,10 @@ export abstract class BreakpointSearch {
     try {
       await this.repo.streamChildrenWithSourcemaps<ICompiledFileInfo, void>({
         files: this.outFiles,
-        processMap: async metadata => {
+        processMap: async discovered => {
+          const map = await this.loadSources(discovered);
           const sources: IDiscoveredSource[] = [];
-          const map = await this.sourceMapFactory.load(metadata);
-          for (const url of map.sources) {
+          for (const url of map?.sources ?? []) {
             if (url === null) {
               continue;
             }
@@ -86,9 +94,7 @@ export abstract class BreakpointSearch {
           }
 
           return {
-            sourceMapUrl: urlUtils.isDataUri(metadata.sourceMapUrl)
-              ? undefined
-              : metadata.sourceMapUrl,
+            sourceMapUrl: discovered.inline ? undefined : discovered.sourceMapUrl,
             sources,
           };
         },
@@ -118,6 +124,35 @@ export abstract class BreakpointSearch {
     }
 
     return sourcePathToCompiled;
+  }
+
+  private async loadSources(
+    discovered: DiscoveredSourceMap,
+  ): Promise<ISourceMapSources | undefined> {
+    const { compiledPath, cacheKey } = discovered;
+    if (!discovered.inline) {
+      return this.sourceMapFactory.loadSources({
+        compiledPath,
+        cacheKey,
+        sourceMapUrl: discovered.sourceMapUrl,
+      });
+    }
+
+    const metadata = { compiledPath, cacheKey, sourceMapUrl: inlineSourceMapUrl };
+    if (discovered.skimmed) {
+      return { metadata, ...discovered.skimmed };
+    }
+
+    // an inline map we couldn't skim, do a full parse
+    const sourceMapUrl = await discovered.readUrl();
+    if (!sourceMapUrl) {
+      return undefined;
+    }
+    const { sources, sourceRoot } = await this.sourceMapFactory.loadSources({
+      ...metadata,
+      sourceMapUrl,
+    });
+    return { metadata, sources, sourceRoot };
   }
 }
 
@@ -256,7 +291,7 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       metadata: DiscoveredMetadata,
     ): Promise<IWorkspaceLocation[]> => {
       const sourceMapUrl = metadata.sourceMapUrl
-        ?? await fs.readFile(metadata.compiledPath, 'utf8').then(parseSourceMappingUrl);
+        ?? await readSourceMappingUrl(metadata.compiledPath);
 
       if (!sourceMapUrl) {
         return [];
