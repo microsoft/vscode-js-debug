@@ -50,17 +50,14 @@ export class TurboSearchStrategy implements ISearchStrategy {
   public async streamChildrenWithSourcemaps<T, R>(opts: ISourcemapStreamOptions<T, R>) {
     const todo: (Promise<R | undefined> | R)[] = [];
 
-    const prevState = (opts.lastState as Record<string, CachedType<T>>) || {};
-    const nextState: Record<string, CachedType<T>> = {};
     await Promise.all(
       [...opts.files.explode()].map(async glob => {
         const key = JSON.stringify(glob);
-        const searchState = prevState[key] || CacheTree.root();
-        await this._streamChildrenWithSourcemaps(searchState, opts, todo, glob);
-
-        const pruned = CacheTree.prune(searchState);
-        if (pruned) {
-          nextState[key] = pruned;
+        const searchState: CachedType<T | undefined> = (await opts.cache?.load(key))
+          ?? CacheTree.root();
+        const changed = await this._streamChildrenWithSourcemaps(searchState, opts, todo, glob);
+        if ((CacheTree.prune(searchState) || changed) && opts.cache) {
+          opts.cache.store(key, searchState);
         }
       }),
     );
@@ -68,13 +65,14 @@ export class TurboSearchStrategy implements ISearchStrategy {
     this.logger.info(LogTag.SourceMapParsing, `turboGlobStream search found ${todo.length} files`);
 
     const done = await Promise.all(todo);
-    return { values: done.filter(truthy), state: nextState };
+    return done.filter(truthy);
   }
 
+  /** Streams children for the glob, returning whether the cache was changed. */
   private async _streamChildrenWithSourcemaps<T, R>(
-    cache: CachedType<T>,
+    cache: CachedType<T | undefined>,
     opts: ISourcemapStreamOptions<T, R>,
-    results: (Promise<R> | R)[],
+    results: (Promise<R | undefined> | R | undefined)[],
     glob: IExplodedGlob,
   ) {
     const tgs = new TurboGlobStream<T | undefined>({
@@ -94,9 +92,13 @@ export class TurboSearchStrategy implements ISearchStrategy {
       });
     });
 
-    tgs.onFile(t => t && results.push(opts.onProcessedMap(t)));
+    tgs.onFile(f =>
+      f.data !== undefined
+      && results.push(opts.onProcessedMap(f.data, { compiledPath: f.path, cacheKey: f.mtime }))
+    );
 
     await tgs.done;
+    return tgs.changed;
   }
 
   protected async globForFiles(files: FileGlobList, onFile: (file: globStream.Entry) => void) {

@@ -60,7 +60,7 @@ describe('ISourceMapRepository', () => {
             },
             onProcessedMap: r => r,
           });
-          return result.values.sort((a, b) => a.compiledPath.length - b.compiledPath.length);
+          return result.sort((a, b) => a.compiledPath.length - b.compiledPath.length);
         };
         const gatherSmNames = async (list: FileGlobList) => {
           const result = await gatherSm(list);

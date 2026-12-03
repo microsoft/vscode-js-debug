@@ -4,7 +4,6 @@
 
 import { promises as fs } from 'fs';
 import { inject, injectable } from 'inversify';
-import * as path from 'path';
 import { Event } from 'vscode';
 import { EventEmitter } from '../common/events';
 import { OutFiles } from '../common/fileGlobList';
@@ -16,9 +15,13 @@ import { ISearchStrategy, ISourcemapStreamOptions } from '../common/sourceMaps/s
 import { ISourcePathResolver } from '../common/sourcePathResolver';
 import { getOptimalCompiledPosition, parseSourceMappingUrl } from '../common/sourceUtils';
 import * as urlUtils from '../common/urlUtils';
-import { AnyLaunchConfiguration } from '../configuration';
 import Dap from '../dap/api';
 import { logPerf } from '../telemetry/performance';
+import {
+  BreakpointPredictorCachedState,
+  ICompiledFileInfo,
+  IDiscoveredSource,
+} from './breakpointPredictorCache';
 
 export interface IWorkspaceLocation {
   absolutePath: string;
@@ -26,53 +29,15 @@ export interface IWorkspaceLocation {
   columnNumber: number; // 1-based
 }
 
-// Symbol we we use to keep the inline source map URL in DisoveredMetadata that
-// we create in _this_ session. We have it as a symbol since we don't want to
-// serialize it.
-const InlineSourceMapUrl = Symbol('InlineSourceMapUrl');
-
-type DiscoveredMetadata = Omit<ISourceMapMetadata, 'sourceMapUrl'> & {
-  sourceMapUrl: { [InlineSourceMapUrl]: string } | string;
+export type DiscoveredMetadata = Omit<ISourceMapMetadata, 'sourceMapUrl'> & {
+  /** Sourcemap URL, or undefined if it's inline in the compiled file. */
+  sourceMapUrl: string | undefined;
   sourceUrl: string;
   resolvedPath: string;
 };
 type MetadataMap = Map<string, Set<DiscoveredMetadata>>;
 
 const longPredictionWarning = 10 * 1000;
-
-@injectable()
-export class BreakpointPredictorCachedState<T> {
-  private value: T | undefined;
-  private readonly path?: string;
-
-  constructor(@inject(AnyLaunchConfiguration) launchConfig: AnyLaunchConfiguration) {
-    if (launchConfig.__workspaceCachePath) {
-      this.path = path.join(launchConfig.__workspaceCachePath, 'bp-predict.json');
-    }
-  }
-
-  public async load(): Promise<T | undefined> {
-    if (this.value || !this.path) {
-      return this.value;
-    }
-
-    try {
-      this.value = JSON.parse(await fs.readFile(this.path, 'utf-8'));
-    } catch {
-      // ignored
-    }
-
-    return this.value;
-  }
-
-  public async store(value: T) {
-    this.value = value;
-    if (this.path) {
-      await fs.mkdir(path.dirname(this.path), { recursive: true });
-      await fs.writeFile(this.path, JSON.stringify(value));
-    }
-  }
-}
 
 @injectable()
 export abstract class BreakpointSearch {
@@ -84,9 +49,7 @@ export abstract class BreakpointSearch {
     @inject(ISourcePathResolver) private readonly sourcePathResolver:
       | ISourcePathResolver
       | undefined,
-    @inject(BreakpointPredictorCachedState) private readonly state: BreakpointPredictorCachedState<
-      unknown
-    >,
+    @inject(BreakpointPredictorCachedState) private readonly state: BreakpointPredictorCachedState,
   ) {}
 
   public abstract getMetadataForPaths(
@@ -94,25 +57,19 @@ export abstract class BreakpointSearch {
   ): Promise<(Set<DiscoveredMetadata> | undefined)[]>;
 
   protected async createMapping(
-    opts?: Partial<
-      ISourcemapStreamOptions<{ discovered: DiscoveredMetadata[]; compiledPath: string }, void>
-    >,
+    opts?: Partial<ISourcemapStreamOptions<ICompiledFileInfo, void>>,
   ): Promise<MetadataMap> {
     if (this.outFiles.empty) {
       return new Map();
     }
 
     const sourcePathToCompiled: MetadataMap = urlUtils.caseNormalizedMap();
-    const cachedState = await this.state.load();
 
     try {
-      const { state } = await this.repo.streamChildrenWithSourcemaps<
-        { discovered: DiscoveredMetadata[]; compiledPath: string },
-        void
-      >({
+      await this.repo.streamChildrenWithSourcemaps<ICompiledFileInfo, void>({
         files: this.outFiles,
         processMap: async metadata => {
-          const discovered: DiscoveredMetadata[] = [];
+          const sources: IDiscoveredSource[] = [];
           const map = await this.sourceMapFactory.load(metadata);
           for (const url of map.sources) {
             if (url === null) {
@@ -123,47 +80,39 @@ export abstract class BreakpointSearch {
               ? await this.sourcePathResolver.urlToAbsolutePath({ url, map })
               : urlUtils.fileUrlToAbsolutePath(url);
 
-            if (!resolvedPath) {
-              continue;
+            if (resolvedPath) {
+              sources.push({ url, resolvedPath });
             }
-
-            discovered.push({
-              ...metadata,
-              sourceMapUrl: urlUtils.isDataUri(metadata.sourceMapUrl)
-                ? { [InlineSourceMapUrl]: metadata.sourceMapUrl }
-                : metadata.sourceMapUrl,
-              resolvedPath,
-              sourceUrl: url,
-            });
           }
 
-          return { discovered, compiledPath: fixDriveLetterAndSlashes(metadata.compiledPath) };
+          return {
+            sourceMapUrl: urlUtils.isDataUri(metadata.sourceMapUrl)
+              ? undefined
+              : metadata.sourceMapUrl,
+            sources,
+          };
         },
-        onProcessedMap: ({ discovered }) => {
-          for (const discovery of discovered) {
-            let set = sourcePathToCompiled.get(discovery.resolvedPath);
+        onProcessedMap: (info, file) => {
+          const compiledPath = fixDriveLetterAndSlashes(file.compiledPath);
+          for (const source of info.sources) {
+            let set = sourcePathToCompiled.get(source.resolvedPath);
             if (!set) {
               set = new Set();
-              sourcePathToCompiled.set(discovery.resolvedPath, set);
+              sourcePathToCompiled.set(source.resolvedPath, set);
             }
 
-            set.add(discovery);
+            set.add({
+              compiledPath,
+              cacheKey: file.cacheKey,
+              sourceMapUrl: info.sourceMapUrl,
+              sourceUrl: source.url,
+              resolvedPath: source.resolvedPath,
+            });
           }
         },
-        lastState: cachedState,
+        cache: this.state,
         ...opts,
       });
-
-      // don't await, we can return early
-      if (state) {
-        this.state
-          .store(state)
-          .catch(e =>
-            this.logger.warn(LogTag.RuntimeException, 'Error saving sourcemap cache', {
-              error: e,
-            })
-          );
-      }
     } catch (error) {
       this.logger.warn(LogTag.RuntimeException, 'Error reading sourcemaps from disk', { error });
     }
@@ -215,7 +164,7 @@ export class TargetedBreakpointSearch extends BreakpointSearch {
     if (toFind.length) {
       const spSet = new Set(toFind.map(i => fixDriveLetterAndSlashes(sourcePaths[i])));
       const entry = this.createMapping({
-        filter: (_, meta) => !meta || meta.discovered.some(d => spSet.has(d.resolvedPath)),
+        filter: (_, meta) => !meta || meta.sources.some(s => spSet.has(s.resolvedPath)),
       });
       for (const i of toFind) {
         this.sourcePathToCompiled.set(sourcePaths[i], entry);
@@ -306,11 +255,8 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       col: number,
       metadata: DiscoveredMetadata,
     ): Promise<IWorkspaceLocation[]> => {
-      const sourceMapUrl = typeof metadata.sourceMapUrl === 'string'
-        ? metadata.sourceMapUrl
-        : metadata.sourceMapUrl.hasOwnProperty(InlineSourceMapUrl)
-        ? metadata.sourceMapUrl[InlineSourceMapUrl]
-        : await fs.readFile(metadata.compiledPath, 'utf8').then(parseSourceMappingUrl);
+      const sourceMapUrl = metadata.sourceMapUrl
+        ?? await fs.readFile(metadata.compiledPath, 'utf8').then(parseSourceMappingUrl);
 
       if (!sourceMapUrl) {
         return [];
@@ -353,7 +299,7 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       ];
     };
 
-    for (const b of params.breakpoints ?? []) {
+    await Promise.all(params.breakpoints.map(async b => {
       const key = `${params.source.path}:${b.line}:${b.column || 1}`;
       if (this.predictedLocations.has(key)) {
         return;
@@ -362,10 +308,11 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       const locations: IWorkspaceLocation[] = [];
       this.predictedLocations.set(key, locations);
 
-      for (const metadata of topLevel) {
-        locations.push(...(await addSourceMapLocations(b.line, b.column || 0, metadata)));
-      }
-    }
+      const found = await Promise.all(
+        [...topLevel].map(metadata => addSourceMapLocations(b.line, b.column || 0, metadata)),
+      );
+      locations.push(...found.flat());
+    }));
   }
 
   /**

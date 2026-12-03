@@ -10,21 +10,21 @@
  *   npx tsx src/test/perf/bpPredictor.perf.ts --root ../vscode --mode warm
  *
  * `cold` deletes any existing cache before running, `warm` reuses the cache
- * written by a previous run. Each invocation should be a fresh process.
+ * written by a previous run. Pass `--runs N` to run N fresh processes and
+ * report the median of each metric.
  */
 
 import 'reflect-metadata';
 
-import { promises as fsPromises, readdirSync, rmSync, statSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { promises as fsPromises, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
+import * as inspector from 'inspector';
 import { tmpdir } from 'os';
 import * as path from 'path';
 import { performance } from 'perf_hooks';
 import { parseArgs } from 'util';
-import {
-  BreakpointPredictorCachedState,
-  BreakpointsPredictor,
-  GlobalBreakpointSearch,
-} from '../../adapter/breakpointPredictor';
+import { BreakpointsPredictor, GlobalBreakpointSearch } from '../../adapter/breakpointPredictor';
+import { BreakpointPredictorCachedState } from '../../adapter/breakpointPredictorCache';
 import { BasicResourceProvider } from '../../adapter/resourceProvider/basicResourceProvider';
 import { OutFiles } from '../../common/fileGlobList';
 import { LocalFsUtils } from '../../common/fsUtils';
@@ -45,8 +45,44 @@ const { values: args } = parseArgs({
     cacheDir: { type: 'string', default: path.join(tmpdir(), 'js-debug-bp-perf') },
     mode: { type: 'string', default: 'cold' },
     source: { type: 'string', default: 'src/vs/base/common/strings.ts' },
+    runs: { type: 'string' },
+    profile: { type: 'string' },
   },
 });
+
+if (args.runs) {
+  const results: Record<string, number | string>[] = [];
+  const childArgs = process.argv.slice(2).filter((a, i, arr) =>
+    a !== '--runs' && arr[i - 1] !== '--runs'
+  );
+  for (let i = 0; i < Number(args.runs); i++) {
+    if (args.mode === 'warm' && i === 0) {
+      // make sure the cache is populated
+      execFileSync(process.execPath, [
+        ...process.execArgv,
+        __filename,
+        ...childArgs,
+        '--mode',
+        'warm',
+      ]);
+    }
+    const out = execFileSync(process.execPath, [...process.execArgv, __filename, ...childArgs]);
+    results.push(JSON.parse(out.toString().trim().split('\n').pop()!));
+  }
+  const median: Record<string, number | string> = { mode: args.mode!, runs: results.length };
+  for (const key of Object.keys(results[0])) {
+    const values = results.map(r => r[key]);
+    if (typeof values[0] === 'number') {
+      const sorted = (values as number[]).sort((a, b) => a - b);
+      median[key] = sorted[Math.floor(sorted.length / 2)];
+    } else if (key !== 'mode') {
+      const sorted = values.map(v => parseFloat(v as string)).sort((a, b) => a - b);
+      median[key] = `${sorted[Math.floor(sorted.length / 2)]}MB`;
+    }
+  }
+  console.log(JSON.stringify(median));
+  process.exit(0);
+}
 
 const root = path.resolve(args.root!);
 const outFiles = (args.outFiles ?? ['${workspaceFolder}/out/**/*.js']).map(o =>
@@ -64,14 +100,6 @@ const launchConfig = {
   __workspaceCachePath: cacheDir,
 } as Partial<AnyLaunchConfiguration> as AnyLaunchConfiguration;
 
-class TrackedCachedState extends BreakpointPredictorCachedState<unknown> {
-  public stored?: Promise<void>;
-  public override store(value: unknown) {
-    this.stored = super.store(value);
-    return this.stored;
-  }
-}
-
 const logger = Logger.null;
 const fsUtils = new LocalFsUtils(fsPromises);
 const resolver = new NodeSourcePathResolver(fsUtils, undefined, {
@@ -87,7 +115,7 @@ const dap = { output: () => undefined } as unknown as Dap.Api;
 const rootFactory = new CachingSourceMapFactory(resolver, dap, logger);
 const smFactory = new SourceMapFactory(rootFactory, new BasicResourceProvider(fsPromises));
 const outFilesList = new OutFiles(launchConfig);
-const cachedState = new TrackedCachedState(launchConfig);
+const cachedState = new BreakpointPredictorCachedState(launchConfig, logger);
 const search = new GlobalBreakpointSearch(
   outFilesList,
   new TurboSearchStrategy(logger),
@@ -97,6 +125,11 @@ const search = new GlobalBreakpointSearch(
   cachedState,
 );
 const predictor = new BreakpointsPredictor(search, outFilesList, logger, smFactory);
+
+const post = <T>(session: inspector.Session, method: string, params?: object) =>
+  new Promise<T>((resolve, reject) =>
+    session.post(method, params, (err, result) => (err ? reject(err) : resolve(result as T)))
+  );
 
 const fmtMb = (n: number) => `${(n / 1024 / 1024).toFixed(1)}MB`;
 
@@ -111,25 +144,43 @@ async function main() {
   const sampler = setInterval(sample, 5);
 
   const source = path.resolve(root, args.source!);
+  const session = args.profile ? new inspector.Session() : undefined;
+  if (session) {
+    session.connect();
+    await post(session, 'Profiler.enable');
+    await post(session, 'Profiler.setSamplingInterval', { interval: 100 });
+    await post(session, 'Profiler.start');
+  }
   const t0 = performance.now();
   const metadata = await predictor.getPredictionForSource(source);
   const t1 = performance.now();
+  if (session) {
+    const { profile } = await post<{ profile: object }>(session, 'Profiler.stop');
+    writeFileSync(args.profile!, JSON.stringify(profile));
+    session.disconnect();
+  }
   await predictor.predictBreakpoints({
     source: { path: source },
     breakpoints: [{ line: 12 }, { line: 28 }],
   });
   const t2 = performance.now();
-  await cachedState.stored;
+  await cachedState.flush();
   const t3 = performance.now();
 
   clearInterval(sampler);
   sample();
 
-  let cache = 'none';
+  let cacheSize = 0;
+  const addSize = (p: string) => {
+    const stat = statSync(p);
+    if (stat.isDirectory()) {
+      readdirSync(p).forEach(f => addSize(path.join(p, f)));
+    } else {
+      cacheSize += stat.size;
+    }
+  };
   try {
-    cache = readdirSync(cacheDir)
-      .map(f => `${f}=${fmtMb(statSync(path.join(cacheDir, f)).size)}`)
-      .join(',');
+    addSize(cacheDir);
   } catch {
     // ignored
   }
@@ -147,7 +198,7 @@ async function main() {
     }).length,
     peakHeap: fmtMb(peakHeap),
     peakRss: fmtMb(peakRss),
-    cache,
+    cache: fmtMb(cacheSize),
   };
 
   console.log(JSON.stringify(result));

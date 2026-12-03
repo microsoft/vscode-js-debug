@@ -13,13 +13,13 @@ import { Container, interfaces } from 'inversify';
 import 'reflect-metadata';
 import * as vscode from 'vscode';
 import {
-  BreakpointPredictorCachedState,
   BreakpointSearch,
   BreakpointsPredictor,
   GlobalBreakpointSearch,
   IBreakpointsPredictor,
   TargetedBreakpointSearch,
 } from './adapter/breakpointPredictor';
+import { BreakpointPredictorCachedState } from './adapter/breakpointPredictorCache';
 import { BreakpointManager } from './adapter/breakpoints';
 import {
   BreakpointConditionFactory,

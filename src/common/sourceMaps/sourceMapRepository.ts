@@ -7,7 +7,9 @@ import { FileGlobList } from '../fileGlobList';
 import { readfile } from '../fsUtils';
 import { parseSourceMappingUrl } from '../sourceUtils';
 import { absolutePathToFileUrl, completeUrl, isDataUri } from '../urlUtils';
+import { CacheTree } from './cacheTree';
 import { ISourceMapMetadata } from './sourceMap';
+import { IGlobCached } from './turboGlobStream';
 
 /**
  * A copy of vscode.RelativePattern, but we can't to import 'vscode' here.
@@ -22,20 +24,30 @@ export const ISearchStrategy = Symbol('ISearchStrategy');
 // todo@connor4312: fallback search strategy during turbo mode's beta
 export const ISearchStrategyFallback = Symbol('ISearchStrategyFallback');
 
+/**
+ * Persistent cache of search state, keyed by an opaque glob key.
+ */
+export interface ISearchStateCache<T> {
+  /** Loads the previously stored state for the key, if any. */
+  load(key: string): Promise<CacheTree<IGlobCached<T>> | undefined>;
+  /** Stores the state for the key. Only called when the state changed. */
+  store(key: string, state: CacheTree<IGlobCached<T>>): void;
+}
+
 export interface ISourcemapStreamOptions<T, R> {
   /** List of files to find. */
   files: FileGlobList;
-  /** First search for processing source map data from disk. T must be JSON-serializable. */
+  /** First search for processing source map data from disk. */
   processMap: (child: Required<ISourceMapMetadata>) => T | Promise<T>;
   /** Second step to handle a processed map. `data` may have been read from cache. */
-  onProcessedMap: (data: T) => R | Promise<R>;
+  onProcessedMap: (data: T, file: { compiledPath: string; cacheKey: number }) => R | Promise<R>;
   /**
    * Optionally filter for processed files. Only files matching this pattern
    * will have the mtime checked, and _may_ result in onProcessedMap calls.
    */
   filter?: (path: string, child?: T) => boolean;
-  /** Last cache state, passing it may speed things up. */
-  lastState?: unknown;
+  /** State cache. Passing it may speed things up. */
+  cache?: ISearchStateCache<T | undefined>;
 }
 
 export interface ISearchStrategy {
@@ -44,11 +56,11 @@ export interface ISearchStrategy {
    * when it encounters new files, then `onProcessedMap` with the result of
    * doing so. `onProcessedMap` may be called with previously-cached data.
    *
-   * Takes and can return a `state` value to make subsequent searches faster.
+   * Uses the `cache` to make subsequent searches faster.
    */
   streamChildrenWithSourcemaps<T, R>(
     opts: ISourcemapStreamOptions<T, R>,
-  ): Promise<{ values: R[]; state: unknown }>;
+  ): Promise<R[]>;
 
   /**
    * Recursively finds all children, calling `onChild` when children are found
