@@ -116,6 +116,11 @@ export class BreakpointPredictorCachedState
     }
   }
 
+  /** Directory where the cache is stored, if any. */
+  public get location() {
+    return this.dir;
+  }
+
   /** @inheritdoc */
   public load(key: string): Promise<CacheState | undefined> {
     let value = this.loaded.get(key);

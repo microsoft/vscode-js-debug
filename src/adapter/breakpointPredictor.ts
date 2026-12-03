@@ -16,6 +16,7 @@ import {
 import { ISourceMapFactory } from '../common/sourceMaps/sourceMapFactory';
 import {
   DiscoveredSourceMap,
+  ISearchStateCache,
   ISearchStrategy,
   ISourcemapStreamOptions,
 } from '../common/sourceMaps/sourceMapRepository';
@@ -46,6 +47,13 @@ export type DiscoveredMetadata = Omit<ISourceMapMetadata, 'sourceMapUrl'> & {
 type MetadataMap = Map<string, Set<DiscoveredMetadata>>;
 
 const longPredictionWarning = 10 * 1000;
+
+/**
+ * In-flight mappings, keyed by everything that affects their result. This
+ * lets concurrently started sessions with the same configuration, such as
+ * those in a compound launch config, share work.
+ */
+const inFlightMappings = new Map<string, Promise<MetadataMap>>();
 
 @injectable()
 export abstract class BreakpointSearch {
@@ -116,7 +124,7 @@ export abstract class BreakpointSearch {
             });
           }
         },
-        cache: this.state,
+        cache: this.cache,
         ...opts,
       });
     } catch (error) {
@@ -124,6 +132,42 @@ export abstract class BreakpointSearch {
     }
 
     return sourcePathToCompiled;
+  }
+
+  /**
+   * Creates a mapping of all outFiles, sharing in-flight work with other
+   * sessions where possible.
+   */
+  protected createSharedMapping(): Promise<MetadataMap> {
+    const fingerprint = this.sourcePathResolver
+      ? this.sourcePathResolver.resolutionFingerprint
+      : '';
+    if (fingerprint === undefined) {
+      return this.createMapping();
+    }
+
+    const key = JSON.stringify([this.state.location, [...this.outFiles.explode()], fingerprint]);
+    let mapping = inFlightMappings.get(key);
+    if (!mapping) {
+      mapping = this.createMapping();
+      inFlightMappings.set(key, mapping);
+      const remove = () => inFlightMappings.delete(key);
+      mapping.then(remove, remove);
+    }
+
+    return mapping;
+  }
+
+  /**
+   * Cache for the search. Resolved paths depend on the source path resolver,
+   * so its configuration is part of the cache key.
+   */
+  private get cache(): ISearchStateCache<ICompiledFileInfo | undefined> {
+    const prefix = this.sourcePathResolver?.resolutionFingerprint ?? '';
+    return {
+      load: key => this.state.load(prefix + key),
+      store: (key, state) => this.state.store(prefix + key, state),
+    };
   }
 
   private async loadSources(
@@ -176,7 +220,7 @@ export class GlobalBreakpointSearch extends BreakpointSearch {
     return logPerf(
       this.logger,
       `BreakpointsPredictor.createInitialMapping`,
-      () => this.createMapping(),
+      () => this.createSharedMapping(),
     );
   }
 }

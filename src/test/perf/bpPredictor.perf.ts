@@ -47,6 +47,7 @@ const { values: args } = parseArgs({
     source: { type: 'string', default: 'src/vs/base/common/strings.ts' },
     runs: { type: 'string' },
     profile: { type: 'string' },
+    sessions: { type: 'string' },
   },
 });
 
@@ -101,31 +102,40 @@ const launchConfig = {
 } as Partial<AnyLaunchConfiguration> as AnyLaunchConfiguration;
 
 const logger = Logger.null;
-const fsUtils = new LocalFsUtils(fsPromises);
-const resolver = new NodeSourcePathResolver(fsUtils, undefined, {
-  workspaceFolder: root,
-  basePath: root,
-  resolveSourceMapLocations: [`${root}/**`, '!**/node_modules/**'],
-  sourceMapOverrides: defaultSourceMapPathOverrides(root),
-  remoteRoot: null,
-  localRoot: null,
-}, logger);
 
-const dap = { output: () => undefined } as unknown as Dap.Api;
-const rootFactory = new CachingSourceMapFactory(resolver, dap, logger);
-const smFactory = new SourceMapFactory(rootFactory, new BasicResourceProvider(fsPromises));
-const outFilesList = new OutFiles(launchConfig);
-const cachedState = new BreakpointPredictorCachedState(launchConfig, logger);
-const search = new GlobalBreakpointSearch(
-  outFilesList,
-  new TurboSearchStrategy(logger),
-  logger,
-  smFactory,
-  resolver,
-  cachedState,
-);
-const predictor = new BreakpointsPredictor(search, outFilesList, logger, smFactory);
+/** Creates an independent predictor stack, like a top-level debug session would have. */
+const createSession = () => {
+  const fsUtils = new LocalFsUtils(fsPromises);
+  const resolver = new NodeSourcePathResolver(fsUtils, undefined, {
+    workspaceFolder: root,
+    basePath: root,
+    resolveSourceMapLocations: [`${root}/**`, '!**/node_modules/**'],
+    sourceMapOverrides: defaultSourceMapPathOverrides(root),
+    remoteRoot: null,
+    localRoot: null,
+  }, logger);
 
+  const dap = { output: () => undefined } as unknown as Dap.Api;
+  const rootFactory = new CachingSourceMapFactory(resolver, dap, logger);
+  const smFactory = new SourceMapFactory(rootFactory, new BasicResourceProvider(fsPromises));
+  const outFilesList = new OutFiles(launchConfig);
+  const cachedState = new BreakpointPredictorCachedState(launchConfig, logger);
+  const search = new GlobalBreakpointSearch(
+    outFilesList,
+    new TurboSearchStrategy(logger),
+    logger,
+    smFactory,
+    resolver,
+    cachedState,
+  );
+  const predictor = new BreakpointsPredictor(search, outFilesList, logger, smFactory);
+  return { predictor, cachedState };
+};
+
+// Additional sessions are started concurrently with the main one, to
+// simulate compound launch configs.
+const { predictor, cachedState } = createSession();
+const otherSessions = Array.from({ length: Number(args.sessions ?? 1) - 1 }, createSession);
 const post = <T>(session: inspector.Session, method: string, params?: object) =>
   new Promise<T>((resolve, reject) =>
     session.post(method, params, (err, result) => (err ? reject(err) : resolve(result as T)))
@@ -152,7 +162,10 @@ async function main() {
     await post(session, 'Profiler.start');
   }
   const t0 = performance.now();
-  const metadata = await predictor.getPredictionForSource(source);
+  const [metadata] = await Promise.all([
+    predictor.getPredictionForSource(source),
+    ...otherSessions.map(s => s.predictor.getPredictionForSource(source)),
+  ]);
   const t1 = performance.now();
   if (session) {
     const { profile } = await post<{ profile: object }>(session, 'Profiler.stop');
@@ -164,7 +177,7 @@ async function main() {
     breakpoints: [{ line: 12 }, { line: 28 }],
   });
   const t2 = performance.now();
-  await cachedState.flush();
+  await Promise.all([cachedState, ...otherSessions.map(s => s.cachedState)].map(s => s.flush()));
   const t3 = performance.now();
 
   clearInterval(sampler);

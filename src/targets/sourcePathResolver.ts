@@ -86,6 +86,11 @@ export abstract class SourcePathResolverBase<T extends ISourcePathResolverOption
 
   constructor(protected readonly options: T, protected readonly logger: ILogger) {}
 
+  /** @inheritdoc */
+  public get resolutionFingerprint(): string | undefined {
+    return `${this.constructor.name}:${JSON.stringify(this.options)}`;
+  }
+
   /**
    * @inheritdoc
    */

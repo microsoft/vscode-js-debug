@@ -26,6 +26,13 @@ export const ISourcePathResolver = Symbol('ISourcePathResolver');
  */
 export interface ISourcePathResolver {
   /**
+   * String that identifies the configuration of the resolver. Resolvers with
+   * equal fingerprints resolve sourcemap sources identically. Undefined if
+   * the resolver can't make that guarantee.
+   */
+  readonly resolutionFingerprint?: string;
+
+  /**
    * Rebases a remote path to a local one using the remote and local roots.
    * The path should should given as a filesystem path, not a URI.
    */

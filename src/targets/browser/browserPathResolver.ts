@@ -50,6 +50,15 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     super(options, logger);
   }
 
+  /**
+   * Resolution also depends on the Vue file mapper's configuration, so
+   * don't claim equivalence with other resolvers.
+   * @override
+   */
+  public override get resolutionFingerprint(): string | undefined {
+    return undefined;
+  }
+
   /** @override */
   private absolutePathToUrlPath(absolutePath: string): { url: string; needsWildcard: boolean } {
     absolutePath = path.normalize(absolutePath);
