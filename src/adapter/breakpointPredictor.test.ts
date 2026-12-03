@@ -18,6 +18,7 @@ import {
   GlobalBreakpointSearch,
 } from './breakpointPredictor';
 import { BreakpointPredictorCachedState } from './breakpointPredictorCache';
+import { SourceMappingIndexes } from './sourceMappingIndex';
 
 describe('BreakpointsPredictor', () => {
   it('waits for in-flight predictions of the same breakpoint', async () => {
@@ -66,6 +67,12 @@ describe('GlobalBreakpointSearch', () => {
     patterns: ['out/**/*.js'],
   }) as OutFiles;
 
+  // no watcher, so only in-flight mappings are shared
+  let indexes: SourceMappingIndexes;
+  beforeEach(() => {
+    indexes = new SourceMappingIndexes({ watch: () => undefined });
+  });
+
   const setup = (fingerprint: string | undefined) => {
     const calls: ISourcemapStreamOptions<unknown, unknown>[] = [];
     const repo = upcastPartial<ISearchStrategy>({
@@ -89,6 +96,7 @@ describe('GlobalBreakpointSearch', () => {
         upcastPartial<ISourceMapFactory>({}),
         upcastPartial<ISourcePathResolver>({ resolutionFingerprint: fingerprint }),
         state,
+        indexes,
       );
 
     return { calls, create };

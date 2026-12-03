@@ -51,12 +51,11 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
   }
 
   /**
-   * Resolution also depends on the Vue file mapper's configuration, so
-   * don't claim equivalence with other resolvers.
+   * Resolution also depends on the configuration of the Vue file mapper.
    * @override
    */
   public override get resolutionFingerprint(): string | undefined {
-    return undefined;
+    return `${super.resolutionFingerprint}:${this.vueMapper.configFingerprint}`;
   }
 
   /** @override */
