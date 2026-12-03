@@ -110,7 +110,7 @@ export const discoverSourceMap = async (
   if (metadata.siblings.includes(maybeSibling)) {
     sourceMapUrl = maybeSibling;
   } else {
-    const found = await skimCompiledFileInWorker(compiledPath);
+    const found = await skimCompiledFileInWorker(compiledPath, metadata.mtime);
     if (!found) {
       return;
     }
