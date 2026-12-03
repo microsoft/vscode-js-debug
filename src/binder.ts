@@ -7,6 +7,7 @@ import { Container } from 'inversify';
 import * as os from 'os';
 import { CancellationToken } from 'vscode';
 import { getAsyncStackPolicy, IAsyncStackPolicy } from './adapter/asyncStackPolicy';
+import { IBreakpointsPredictor } from './adapter/breakpointPredictor';
 import { DebugAdapter } from './adapter/debugAdapter';
 import { DiagnosticToolSuggester } from './adapter/diagnosticToolSuggester';
 import { SelfProfile } from './adapter/selfProfile';
@@ -18,6 +19,7 @@ import { EventEmitter, IDisposable } from './common/events';
 import { ILogger, LogTag, resolveLoggerOptions } from './common/logging';
 import { MutableLaunchConfig } from './common/mutableLaunchConfig';
 import { mapValues, once, truthy } from './common/objUtils';
+import { fixDriveLetterAndSlashes } from './common/pathUtils';
 import { getDeferred } from './common/promiseUtil';
 import * as urlUtils from './common/urlUtils';
 import {
@@ -87,6 +89,7 @@ export class Binder implements IDisposable {
   private _launchParams?: AnyLaunchConfiguration;
   private _asyncStackPolicy?: IAsyncStackPolicy;
   private _serviceTree = new WeakMap<ITarget, Container>();
+  private _pendingPrefetches: Dap.SetBreakpointsParams[] = [];
 
   /** Root of the session tree. Undefined until a launch/attach request is received. */
   private _root = new TreeNode(undefined);
@@ -128,6 +131,7 @@ export class Binder implements IDisposable {
     dap.on('setBreakpoints', async params => {
       if (params.breakpoints?.length) {
         _rootServices.get(DiagnosticToolSuggester).notifyHadBreakpoint();
+        this.prefetchBreakpoints(params);
       }
 
       return {
@@ -242,6 +246,10 @@ export class Binder implements IDisposable {
     if (params.rootPath) params.rootPath = urlUtils.platformPathToPreferredCase(params.rootPath);
     this._launchParams = params;
 
+    const prefetches = this._pendingPrefetches;
+    this._pendingPrefetches = [];
+    prefetches.forEach(p => this.prefetchBreakpoints(p));
+
     const boots = await Promise.all(
       [...this.getLaunchers()].map(l => this._launch(l, params, cts.token)),
     );
@@ -252,6 +260,44 @@ export class Binder implements IDisposable {
     });
 
     return {};
+  }
+
+  /**
+   * Starts predicting breakpoint locations for the given breakpoints, if the
+   * session will need to. This lets prediction run while the debuggee is
+   * still starting up, instead of only once its target is attached and
+   * waiting on the predictor before it can run. Targets share the root's
+   * predictor, so they'll pick up the predictions made here.
+   */
+  public prefetchBreakpoints(params: Dap.SetBreakpointsParams) {
+    if (!params.source.path || !params.breakpoints?.length) {
+      return;
+    }
+
+    const launchParams = this._launchParams;
+    if (!launchParams) {
+      this._pendingPrefetches.push(params);
+      return;
+    }
+
+    // Mirrors the cases in which the BreakpointManager waits on the predictor.
+    if (
+      launchParams.pauseForSourceMap
+      || ('perScriptSourcemaps' in launchParams && launchParams.perScriptSourcemaps === 'yes')
+    ) {
+      return;
+    }
+
+    const logger = this._rootServices.get<ILogger>(ILogger);
+    this._rootServices
+      .get<IBreakpointsPredictor>(IBreakpointsPredictor)
+      .predictBreakpoints({
+        ...params,
+        source: { ...params.source, path: fixDriveLetterAndSlashes(params.source.path, true) },
+      })
+      .catch(error =>
+        logger.warn(LogTag.RuntimeException, 'Error prefetching breakpoints', { error })
+      );
   }
 
   private reportBootTelemetry(rawParams: AnyLaunchConfiguration) {

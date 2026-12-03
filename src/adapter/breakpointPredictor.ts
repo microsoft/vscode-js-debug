@@ -295,6 +295,7 @@ export interface IBreakpointsPredictor {
 @injectable()
 export class BreakpointsPredictor implements IBreakpointsPredictor {
   private readonly predictedLocations = new Map<string, IWorkspaceLocation[]>();
+  private readonly pendingPredictions = new Map<string, Promise<void>>();
   private readonly longParseEmitter = new EventEmitter<void>();
 
   /**
@@ -378,19 +379,23 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       ];
     };
 
-    await Promise.all(params.breakpoints.map(async b => {
+    await Promise.all(params.breakpoints.map(b => {
       const key = `${params.source.path}:${b.line}:${b.column || 1}`;
-      if (this.predictedLocations.has(key)) {
-        return;
+      let pending = this.pendingPredictions.get(key);
+      if (!pending) {
+        const locations: IWorkspaceLocation[] = [];
+        this.predictedLocations.set(key, locations);
+        pending = Promise.all(
+          [...topLevel].map(metadata => addSourceMapLocations(b.line, b.column || 0, metadata)),
+        ).then(found => {
+          locations.push(...found.flat());
+        });
+        this.pendingPredictions.set(key, pending);
       }
 
-      const locations: IWorkspaceLocation[] = [];
-      this.predictedLocations.set(key, locations);
-
-      const found = await Promise.all(
-        [...topLevel].map(metadata => addSourceMapLocations(b.line, b.column || 0, metadata)),
-      );
-      locations.push(...found.flat());
+      // Wait for predictions started by earlier callers too, so that callers
+      // don't set breakpoints before their locations are known.
+      return pending;
     }));
   }
 

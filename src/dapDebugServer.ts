@@ -268,6 +268,7 @@ function startDebugServer(options: net.ListenOptions) {
             binder.dispose();
             managers.delete(manager);
           });
+          initialized.setBreakpointsParams.forEach(p => binder.prefetchBreakpoints(p.params));
           initialized.deferred.resolve(await binder.boot(initialized.launchParams, dap));
         }
       } catch (e) {

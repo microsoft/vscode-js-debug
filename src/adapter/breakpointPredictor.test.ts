@@ -6,12 +6,59 @@ import { expect } from 'chai';
 import { FileGlobList, OutFiles } from '../common/fileGlobList';
 import { Logger } from '../common/logging/logger';
 import { upcastPartial } from '../common/objUtils';
+import { delay, getDeferred } from '../common/promiseUtil';
+import { SourceMap } from '../common/sourceMaps/sourceMap';
 import { ISourceMapFactory } from '../common/sourceMaps/sourceMapFactory';
 import { ISearchStrategy, ISourcemapStreamOptions } from '../common/sourceMaps/sourceMapRepository';
 import { ISourcePathResolver } from '../common/sourcePathResolver';
 import { AnyLaunchConfiguration } from '../configuration';
-import { GlobalBreakpointSearch } from './breakpointPredictor';
+import {
+  BreakpointSearch,
+  BreakpointsPredictor,
+  GlobalBreakpointSearch,
+} from './breakpointPredictor';
 import { BreakpointPredictorCachedState } from './breakpointPredictorCache';
+
+describe('BreakpointsPredictor', () => {
+  it('waits for in-flight predictions of the same breakpoint', async () => {
+    const outFiles = new FileGlobList({ rootPath: '/project', patterns: [] }) as OutFiles;
+    const metadata = {
+      compiledPath: '/project/out/a.js',
+      sourceMapUrl: 'file:///project/out/a.js.map',
+      sourceUrl: '../src/a.ts',
+      resolvedPath: '/project/src/a.ts',
+    };
+    const search = upcastPartial<BreakpointSearch>({
+      getMetadataForPaths: async paths =>
+        paths.map(p => (p === metadata.resolvedPath ? new Set([metadata]) : undefined)),
+    });
+
+    const mapLoaded = getDeferred<void>();
+    const factory = upcastPartial<ISourceMapFactory>({
+      load: () => mapLoaded.promise.then(() => upcastPartial<SourceMap>({})),
+      guardSourceMapFn: () => ({ line: 42, column: 3 }) as never,
+    });
+
+    const predictor = new BreakpointsPredictor(search, outFiles, Logger.null, factory);
+    const params = { source: { path: metadata.resolvedPath }, breakpoints: [{ line: 1 }] };
+    let secondDone = false;
+    const first = predictor.predictBreakpoints(params);
+    const second = predictor.predictBreakpoints(params).then(() => (secondDone = true));
+
+    await delay(5);
+    expect(secondDone).to.be.false;
+
+    mapLoaded.resolve();
+    await Promise.all([first, second]);
+    expect(
+      predictor.predictedResolvedLocations({
+        absolutePath: metadata.resolvedPath,
+        lineNumber: 1,
+        columnNumber: 1,
+      }),
+    ).to.deep.equal([{ absolutePath: metadata.compiledPath, lineNumber: 42, columnNumber: 4 }]);
+  });
+});
 
 describe('GlobalBreakpointSearch', () => {
   const outFiles = new FileGlobList({
