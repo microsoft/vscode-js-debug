@@ -3,7 +3,7 @@
  *--------------------------------------------------------*/
 
 import { existsSync } from 'fs';
-import { availableParallelism } from 'os';
+import * as os from 'os';
 import { join } from 'path';
 import { Worker } from 'worker_threads';
 import { fsWorkerMarker, FsWorkerRequest, FsWorkerResponse, IFsWorkerResults } from './fsWorker';
@@ -46,7 +46,8 @@ export class FsWorkerPool {
       );
       FsWorkerPool._instance = new FsWorkerPool(
         workerPath,
-        Math.min(8, Math.max(2, Math.floor(availableParallelism() / 2))),
+        // availableParallelism was added in Node 18.14
+        Math.min(8, Math.max(2, Math.floor((os.availableParallelism?.() ?? os.cpus().length) / 2))),
       );
     }
 
@@ -191,7 +192,13 @@ export class FsWorkerPool {
  * are unavailable or fail. Errors from the operation itself are rethrown.
  */
 async function withPool<T>(fn: (pool: FsWorkerPool) => Promise<T>, fallback: () => Promise<T>) {
-  const pool = FsWorkerPool.instance;
+  let pool: FsWorkerPool | undefined;
+  try {
+    pool = FsWorkerPool.instance;
+  } catch {
+    // fall back
+  }
+
   if (pool) {
     try {
       return await fn(pool);
