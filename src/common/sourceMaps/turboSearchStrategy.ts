@@ -8,15 +8,15 @@ import { FileGlobList, IExplodedGlob } from '../fileGlobList';
 import { ILogger, LogTag } from '../logging';
 import { truthy } from '../objUtils';
 import { fixDriveLetterAndSlashes } from '../pathUtils';
+import { limitConcurrency } from '../promiseUtil';
 import { CacheTree } from './cacheTree';
-import {
-  createMetadataForFile,
-  ISearchStrategy,
-  ISourcemapStreamOptions,
-} from './sourceMapRepository';
+import { discoverSourceMap, ISearchStrategy, ISourcemapStreamOptions } from './sourceMapRepository';
 import { IGlobCached, TurboGlobStream } from './turboGlobStream';
 
 type CachedType<T> = CacheTree<IGlobCached<T>>;
+
+/** Limit on concurrently processed files, to avoid EMFILE errors in large workspaces. */
+const maxConcurrentFiles = 64;
 
 /**
  * A search strategy that leverages knowledge about the cache to avoid
@@ -50,17 +50,14 @@ export class TurboSearchStrategy implements ISearchStrategy {
   public async streamChildrenWithSourcemaps<T, R>(opts: ISourcemapStreamOptions<T, R>) {
     const todo: (Promise<R | undefined> | R)[] = [];
 
-    const prevState = (opts.lastState as Record<string, CachedType<T>>) || {};
-    const nextState: Record<string, CachedType<T>> = {};
     await Promise.all(
       [...opts.files.explode()].map(async glob => {
         const key = JSON.stringify(glob);
-        const searchState = prevState[key] || CacheTree.root();
-        await this._streamChildrenWithSourcemaps(searchState, opts, todo, glob);
-
-        const pruned = CacheTree.prune(searchState);
-        if (pruned) {
-          nextState[key] = pruned;
+        const searchState: CachedType<T | undefined> = (await opts.cache?.load(key))
+          ?? CacheTree.root();
+        const changed = await this._streamChildrenWithSourcemaps(searchState, opts, todo, glob);
+        if ((CacheTree.prune(searchState) || changed) && opts.cache) {
+          opts.cache.store(key, searchState);
         }
       }),
     );
@@ -68,13 +65,14 @@ export class TurboSearchStrategy implements ISearchStrategy {
     this.logger.info(LogTag.SourceMapParsing, `turboGlobStream search found ${todo.length} files`);
 
     const done = await Promise.all(todo);
-    return { values: done.filter(truthy), state: nextState };
+    return done.filter(truthy);
   }
 
+  /** Streams children for the glob, returning whether the cache was changed. */
   private async _streamChildrenWithSourcemaps<T, R>(
-    cache: CachedType<T>,
+    cache: CachedType<T | undefined>,
     opts: ISourcemapStreamOptions<T, R>,
-    results: (Promise<R> | R)[],
+    results: (Promise<R | undefined> | R | undefined)[],
     glob: IExplodedGlob,
   ) {
     const tgs = new TurboGlobStream<T | undefined>({
@@ -83,8 +81,10 @@ export class TurboSearchStrategy implements ISearchStrategy {
       cwd: glob.cwd,
       cache,
       filter: opts.filter,
-      fileProcessor: (file, metadata) =>
-        createMetadataForFile(file, metadata).then(m => m && opts.processMap(m)),
+      fileProcessor: limitConcurrency(
+        maxConcurrentFiles,
+        (file, metadata) => discoverSourceMap(file, metadata).then(m => m && opts.processMap(m)),
+      ),
     });
 
     tgs.onError(({ path, error }) => {
@@ -94,9 +94,13 @@ export class TurboSearchStrategy implements ISearchStrategy {
       });
     });
 
-    tgs.onFile(t => t && results.push(opts.onProcessedMap(t)));
+    tgs.onFile(f =>
+      f.data !== undefined
+      && results.push(opts.onProcessedMap(f.data, { compiledPath: f.path, cacheKey: f.mtime }))
+    );
 
     await tgs.done;
+    return tgs.changed;
   }
 
   protected async globForFiles(files: FileGlobList, onFile: (file: globStream.Entry) => void) {

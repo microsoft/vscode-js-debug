@@ -14,7 +14,6 @@ import {
   properRelative,
   properResolve,
 } from '../../common/pathUtils';
-import { SourceMap } from '../../common/sourceMaps/sourceMap';
 import {
   defaultPathMappingResolver,
   getComputedSourceRoot,
@@ -49,6 +48,15 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     logger: ILogger,
   ) {
     super(options, logger);
+  }
+
+  /**
+   * Resolution also depends on the Vue file mapper's configuration, so
+   * don't claim equivalence with other resolvers.
+   * @override
+   */
+  public override get resolutionFingerprint(): string | undefined {
+    return undefined;
   }
 
   /** @override */
@@ -164,7 +172,7 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     }
   }
 
-  private async sourceMapSourceToAbsolute(url: string, map: SourceMap) {
+  private async sourceMapSourceToAbsolute(url: string, map: Required<IUrlResolution>['map']) {
     if (!this.shouldResolveSourceMap(map.metadata)) {
       return undefined;
     }

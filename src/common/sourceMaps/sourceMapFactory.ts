@@ -14,7 +14,9 @@ import { ILogger, LogTag } from '../logging';
 import { truthy } from '../objUtils';
 import { ISourcePathResolver } from '../sourcePathResolver';
 import { fileUrlToAbsolutePath, isDataUri } from '../urlUtils';
-import { ISourceMapMetadata, SourceMap } from './sourceMap';
+import { skimSourceMapFileInWorker } from './fsWorkerPool';
+import { ISourceMapMetadata, ISourceMapSources, SourceMap } from './sourceMap';
+import { decodeDataUri, skimSourceMap } from './sourceMapSkim';
 
 export const ISourceMapFactory = Symbol('ISourceMapFactory');
 
@@ -27,6 +29,13 @@ export interface ISourceMapFactory {
    * @throws a {@link ProtocolError} if it cannot be parsed
    */
   load(metadata: ISourceMapMetadata): Promise<SourceMap>;
+
+  /**
+   * Loads only the sources of the provided source map, which is much cheaper
+   * than a full {@link load}. The result is not cached.
+   * @throws if the map cannot be read or parsed
+   */
+  loadSources(metadata: ISourceMapMetadata): Promise<ISourceMapSources>;
 
   /**
    * Guards a call to a source map invokation to catch parse errors. Sourcemap
@@ -44,6 +53,10 @@ export const IRootSourceMapFactory = Symbol('IRootSourceMapFactory');
  */
 export interface IRootSourceMapFactory extends IDisposable {
   load(resourceProvider: IResourceProvider, metadata: ISourceMapMetadata): Promise<SourceMap>;
+  loadSources(
+    resourceProvider: IResourceProvider,
+    metadata: ISourceMapMetadata,
+  ): Promise<ISourceMapSources>;
   guardSourceMapFn<T>(sourceMap: SourceMap, fn: () => T, defaultValue: () => T): T;
 }
 
@@ -57,6 +70,11 @@ export class SourceMapFactory implements ISourceMapFactory {
   /** @inheritdoc */
   load(metadata: ISourceMapMetadata): Promise<SourceMap> {
     return this.root.load(this.resourceProvider, metadata);
+  }
+
+  /** @inheritdoc */
+  loadSources(metadata: ISourceMapMetadata): Promise<ISourceMapSources> {
+    return this.root.loadSources(this.resourceProvider, metadata);
   }
 
   /** @inheritdoc */
@@ -104,7 +122,43 @@ export class RootSourceMapFactory implements IRootSourceMapFactory {
   /**
    * @inheritdoc
    */
-  public async load(
+  public load(
+    resourceProvider: IResourceProvider,
+    metadata: ISourceMapMetadata,
+  ): Promise<SourceMap> {
+    return this.loadUncached(resourceProvider, metadata);
+  }
+
+  /**
+   * @inheritdoc
+   */
+  public async loadSources(
+    resourceProvider: IResourceProvider,
+    metadata: ISourceMapMetadata,
+  ): Promise<ISourceMapSources> {
+    // Skim the map for its sources without fully parsing it, if we can.
+    // Otherwise (e.g. index maps with URL sections, or maps that need to be
+    // path-mapped) fall back to a full parse.
+    try {
+      const { sourceMapUrl } = metadata;
+      const absolutePath = fileUrlToAbsolutePath(sourceMapUrl);
+      const skimmed = absolutePath
+        ? await skimSourceMapFileInWorker(this.pathResolve.rebaseRemoteToLocal(absolutePath))
+        : isDataUri(sourceMapUrl)
+        ? skimSourceMap(decodeDataUri(sourceMapUrl))
+        : undefined;
+      if (skimmed) {
+        return { metadata, ...skimmed };
+      }
+    } catch {
+      // fall through
+    }
+
+    const map = await this.loadUncached(resourceProvider, metadata);
+    return { metadata, sourceRoot: map.sourceRoot, sources: map.actualSources };
+  }
+
+  private async loadUncached(
     resourceProvider: IResourceProvider,
     metadata: ISourceMapMetadata,
   ): Promise<SourceMap> {

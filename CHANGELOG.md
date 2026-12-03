@@ -11,6 +11,7 @@ This changelog records changes to stable releases since 1.50.2. "TBA" changes he
 - fix: decode URL-encoded source map sources, such as `%5Bfoo%5D.ts` emitted by esbuild ([#2463](https://github.com/microsoft/vscode-js-debug/issues/2463))
 - fix: open the correct call stack source after a cross-origin browser navigation ([#2469](https://github.com/microsoft/vscode-js-debug/issues/2469))
 - fix: use `$returnValue` as the evaluate name of the return value, so that its properties can be set with `setExpression` ([#2466](https://github.com/microsoft/vscode-js-debug/issues/2466))
+- perf: make the breakpoint predictor much faster and use far less memory when reading sourcemaps from `outFiles`, and store its cache in a compact binary format that no longer runs out of memory in large workspaces
 
 ## 1.140 (September 2026)
 

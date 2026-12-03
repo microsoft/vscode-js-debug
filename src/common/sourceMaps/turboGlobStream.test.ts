@@ -41,11 +41,12 @@ describe('TurboGlobStream', () => {
           },
         });
         tgs.onError(reject);
-        tgs.onFile(result => matches.push(result));
+        tgs.onFile(result => matches.push(result.data));
         tgs.done
-          .then(() =>
-            expect(matches.sort()).to.deep.equal(expected, `bad result in call number ${i + 1}`)
-          )
+          .then(() => {
+            expect(matches.sort()).to.deep.equal(expected, `bad result in call number ${i + 1}`);
+            expect(tgs.changed).to.equal(i === 0, `bad changed state in call number ${i + 1}`);
+          })
           .then(resolve, reject);
       });
     }

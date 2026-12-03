@@ -2,8 +2,8 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
-import match from 'micromatch';
 import * as path from 'path';
+import { GlobListMatcher } from '../common/globListMatcher';
 import { ILogger, LogTag } from '../common/logging';
 import { node15InternalsPrefix } from '../common/node15Internal';
 import {
@@ -81,7 +81,15 @@ export abstract class SourcePathResolverBase<T extends ISourcePathResolverOption
     return prefix + suffix;
   });
 
+  private resolveMatcherCaseSensitive?: GlobListMatcher;
+  private resolveMatcherCaseInsensitive?: GlobListMatcher;
+
   constructor(protected readonly options: T, protected readonly logger: ILogger) {}
+
+  /** @inheritdoc */
+  public get resolutionFingerprint(): string | undefined {
+    return `${this.constructor.name}:${JSON.stringify(this.options)}`;
+  }
 
   /**
    * @inheritdoc
@@ -133,12 +141,17 @@ export abstract class SourcePathResolverBase<T extends ISourcePathResolverOption
     const rebased = this.rebaseRemoteToLocal(sourcePath);
     const testLocations = rebased !== sourcePath ? [sourcePath, rebased] : [sourcePath];
 
-    const l = match(testLocations.map(forceForwardSlashes), this.resolvePatterns, {
-      dot: true,
-      nocase: !caseSensitive,
-    });
+    const matcher = caseSensitive
+      ? (this.resolveMatcherCaseSensitive ??= new GlobListMatcher(this.resolvePatterns, {
+        dot: true,
+        nocase: false,
+      }))
+      : (this.resolveMatcherCaseInsensitive ??= new GlobListMatcher(this.resolvePatterns, {
+        dot: true,
+        nocase: true,
+      }));
 
-    return l.length > 0;
+    return testLocations.some(l => matcher.isMatch(forceForwardSlashes(l)));
   }
 
   /**

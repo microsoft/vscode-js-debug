@@ -6,6 +6,7 @@ import { Dirent, promises as fs, Stats } from 'fs';
 import micromatch from 'micromatch';
 import { isAbsolute, relative, sep } from 'path';
 import toAbsGlob from 'to-absolute-glob';
+import { BinaryReader, BinaryWriter } from '../binaryEncoding';
 import { EventEmitter } from '../events';
 import { memoize } from '../objUtils';
 import { forceForwardSlashes } from '../pathUtils';
@@ -26,7 +27,8 @@ type PatternElem = string | RegExp;
 
 interface ITokensContext {
   elements: PatternElem[];
-  seen: Set<string>;
+  /** Bitmask of token indices each node was visited with. */
+  seen: Map<CacheTree<unknown>, number>;
 }
 
 export type FileProcessorFn<T> = (
@@ -51,6 +53,8 @@ export interface ITurboGlobStreamOptions<E> {
 
 const forwardSlashRe = /\//g;
 
+type IStatLike = Pick<Stats, 'mtimeMs' | 'isFile' | 'isDirectory'>;
+
 /**
  * A smart, cachable glob-stream-like implementation. Caches tree info in its
  * `CacheTree` and takes an extractor to pull and cache data from files.
@@ -59,17 +63,23 @@ export class TurboGlobStream<E> {
   /** Promise that resolves once globbing is done */
   public readonly done: Promise<void>;
 
-  private readonly stat = memoize((path: string) => fs.lstat(path));
+  private readonly stats = new Map<CacheTree<IGlobCached<E>>, Promise<IStatLike>>();
   private readonly readdir = memoize((path: string) => fs.readdir(path, { withFileTypes: true }));
   private readonly alreadyProcessedFiles = new Set<CacheTree<IGlobCached<E>>>();
 
   private readonly filter?: (path: string, previousData?: E) => boolean;
   private readonly ignore: ((path: string) => boolean)[];
   private readonly processor: FileProcessorFn<E>;
-  private readonly fileEmitter = new EventEmitter<E>();
+  private readonly fileEmitter = new EventEmitter<IGlobFile<E>>();
   public readonly onFile = this.fileEmitter.event;
   private readonly errorEmitter = new EventEmitter<{ path: string; error: Error }>();
   public readonly onError = this.errorEmitter.event;
+
+  /**
+   * Gets whether the cache was modified during the glob. Does not include
+   * removals that happen in {@link CacheTree.prune}.
+   */
+  public changed = false;
 
   constructor(opts: ITurboGlobStreamOptions<E>) {
     this.processor = opts.fileProcessor;
@@ -91,6 +101,7 @@ export class TurboGlobStream<E> {
       expand: true,
     } as micromatch.Options) as IParsedMinimatch[];
 
+    const cwdEntry = CacheTree.getPath(opts.cache, opts.cwd);
     this.done = Promise.all(
       match.map(m => {
         const tokens: PatternElem[] = [];
@@ -124,9 +135,8 @@ export class TurboGlobStream<E> {
 
         // base case of starting with a **, normally handled by `getDirectoryReadDescends`
         const depths = tokens[0] === '**' ? [0, 1] : [0];
-        const cacheEntry = CacheTree.getPath(opts.cache, opts.cwd);
-        const ctx = { elements: tokens, seen: new Set<string>() };
-        return Promise.all(depths.map(d => this.readSomething(ctx, d, opts.cwd, [], cacheEntry)));
+        const ctx: ITokensContext = { elements: tokens, seen: new Map() };
+        return Promise.all(depths.map(d => this.readSomething(ctx, d, opts.cwd, [], cwdEntry)));
       }),
     ).then(() => undefined);
   }
@@ -148,16 +158,19 @@ export class TurboGlobStream<E> {
     }
 
     // Skip generic paths (we don't know if it's a file or not at this point)
-    // if we already visited that with the same token index state.
-    const seenKey = `${ti}:${path}`;
-    if (ctx.seen.has(seenKey)) {
-      return;
+    // if we already visited that with the same token index state. Patterns
+    // with more than 31 segments are unheard of, but just don't dedupe them.
+    if (ti < 31) {
+      const seen = ctx.seen.get(cache) || 0;
+      if (seen & (1 << ti)) {
+        return;
+      }
+      ctx.seen.set(cache, seen | (1 << ti));
     }
-    ctx.seen.add(seenKey);
 
-    let stat: Stats;
+    let stat: IStatLike;
     try {
-      stat = await this.stat(path);
+      stat = await this.stat(path, cache);
     } catch (error) {
       this.errorEmitter.fire({ path, error });
       return;
@@ -174,12 +187,15 @@ export class TurboGlobStream<E> {
       // children added or removed.
       if (cd.type === CachedType.Directory) {
         const todo: unknown[] = [];
-        const entries = Object.entries(cache.children);
-        const siblings = entries
-          .filter(([, e]) => e.data?.type !== CachedType.Directory)
-          .map(([n]) => n);
+        const siblings: string[] = [];
+        for (const name in cache.children) {
+          if (cache.children[name].data?.type !== CachedType.Directory) {
+            siblings.push(name);
+          }
+        }
 
-        for (const [name, child] of Object.entries(cache.children)) {
+        for (const name in cache.children) {
+          const child = cache.children[name];
           // for cached objects with a type, recurse normally. For ones without,
           // try to stat them first (may have been interrupted before they were finished)
           todo.push(
@@ -192,7 +208,7 @@ export class TurboGlobStream<E> {
                 siblings,
                 cache,
               )
-              : this.stat(path).then(
+              : this.stat(path + '/' + name, child).then(
                 stat =>
                   this.handleDirectoryEntry(
                     ctx,
@@ -209,7 +225,11 @@ export class TurboGlobStream<E> {
         await Promise.all(todo);
       } else if (cd.type === CachedType.File) {
         this.alreadyProcessedFiles.add(cache);
-        this.fileEmitter.fire(cd.extracted);
+        this.fileEmitter.fire({
+          path: this.toPlatformPath(path),
+          mtime: cd.mtime,
+          data: cd.extracted,
+        });
       }
       return;
     }
@@ -221,6 +241,15 @@ export class TurboGlobStream<E> {
       this.alreadyProcessedFiles.add(cache);
       await this.handleFile(stat.mtimeMs, path, siblings, cache);
     }
+  }
+
+  private stat(path: string, node: CacheTree<IGlobCached<E>>) {
+    let stat = this.stats.get(node);
+    if (!stat) {
+      stat = fs.lstat(path);
+      this.stats.set(node, stat);
+    }
+    return stat;
   }
 
   private applyFilterToFile(name: string, path: string, parentCache: CacheTree<IGlobCached<E>>) {
@@ -260,6 +289,9 @@ export class TurboGlobStream<E> {
 
     // note: intentionally making the child before the filter check, so it
     // exists in the tree even if this current glob filters it out
+    if (!this.changed && !Object.prototype.hasOwnProperty.call(cache.children, dirent.name)) {
+      this.changed = true;
+    }
     const nextChild = CacheTree.getOrMakeChild(cache, dirent.name);
     if (dirent.type === CachedType.File && !this.applyFilterToFile(dirent.name, nextPath, cache)) {
       return;
@@ -323,7 +355,7 @@ export class TurboGlobStream<E> {
     siblings: readonly string[],
     cache: CacheTree<IGlobCached<E>>,
   ) {
-    const platformPath = sep === '/' ? path : path.replace(forwardSlashRe, sep);
+    const platformPath = this.toPlatformPath(path);
     let extracted: E;
     try {
       extracted = await this.processor(platformPath, { siblings, mtime });
@@ -333,7 +365,12 @@ export class TurboGlobStream<E> {
     }
 
     cache.data = { type: CachedType.File, mtime, extracted };
-    this.fileEmitter.fire(extracted);
+    this.changed = true;
+    this.fileEmitter.fire({ path: platformPath, mtime, data: extracted });
+  }
+
+  private toPlatformPath(path: string) {
+    return sep === '/' ? path : path.replace(forwardSlashRe, sep);
   }
 
   private async handleDir(
@@ -374,7 +411,18 @@ export class TurboGlobStream<E> {
 
     await Promise.all(todo);
     cache.data = { type: CachedType.Directory, mtime };
+    this.changed = true;
   }
+}
+
+/** A file emitted from the {@link TurboGlobStream} */
+export interface IGlobFile<E> {
+  /** Platform path of the file. */
+  path: string;
+  /** mtime of the file. */
+  mtime: number;
+  /** Data extracted from the file, possibly cached. */
+  data: E;
 }
 
 export type IGlobCached<TFileData> =
@@ -388,7 +436,57 @@ export type IGlobCached<TFileData> =
     extracted: TFileData;
   };
 
-const enum CachedType {
+export const enum CachedType {
   Directory,
   File,
+}
+
+const enum GlobCachedTag {
+  None,
+  Directory,
+  FileWithoutData,
+  FileWithData,
+}
+
+export namespace GlobCached {
+  /** Writes a cache entry to the binary writer. */
+  export function write<T>(
+    w: BinaryWriter,
+    value: IGlobCached<T> | undefined,
+    writeData: (w: BinaryWriter, data: T) => void,
+  ) {
+    if (!value) {
+      w.u8(GlobCachedTag.None);
+    } else if (value.type === CachedType.Directory) {
+      w.u8(GlobCachedTag.Directory);
+      w.f64(value.mtime);
+    } else if (value.extracted === undefined) {
+      w.u8(GlobCachedTag.FileWithoutData);
+      w.f64(value.mtime);
+    } else {
+      w.u8(GlobCachedTag.FileWithData);
+      w.f64(value.mtime);
+      writeData(w, value.extracted);
+    }
+  }
+
+  /** Reads a cache entry written with {@link write}. */
+  export function read<T>(
+    r: BinaryReader,
+    readData: (r: BinaryReader) => T,
+  ): IGlobCached<T | undefined> | undefined {
+    const tag = r.u8();
+    switch (tag) {
+      case GlobCachedTag.None:
+        return undefined;
+      case GlobCachedTag.Directory:
+        return { type: CachedType.Directory, mtime: r.f64() };
+      case GlobCachedTag.FileWithoutData:
+        return { type: CachedType.File, mtime: r.f64(), extracted: undefined };
+      case GlobCachedTag.FileWithData:
+        return { type: CachedType.File, mtime: r.f64(), extracted: readData(r) };
+      default:
+        throw new Error(`Unknown glob cache tag ${tag}`);
+    }
+  }
 }
