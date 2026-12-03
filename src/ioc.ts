@@ -17,7 +17,6 @@ import {
   BreakpointsPredictor,
   GlobalBreakpointSearch,
   IBreakpointsPredictor,
-  TargetedBreakpointSearch,
 } from './adapter/breakpointPredictor';
 import { BreakpointPredictorCachedState } from './adapter/breakpointPredictorCache';
 import { BreakpointManager } from './adapter/breakpoints';
@@ -179,10 +178,11 @@ export const createTargetContainer = (
     .toDynamicValue(ctx => ctx.container.get(PerformanceProviderFactory).create())
     .inSingletonScope();
 
-  // nested children only run targeted search
+  // Nested children, such as workers and child processes, can start later
+  // than their parent, so they do their own search to pick up changes.
   if (target.parent()) {
     container.bind(IBreakpointsPredictor).to(BreakpointsPredictor).inSingletonScope();
-    container.bind(BreakpointSearch).to(TargetedBreakpointSearch).inSingletonScope();
+    container.bind(BreakpointSearch).to(GlobalBreakpointSearch).inSingletonScope();
   }
 
   container

@@ -200,6 +200,9 @@ export abstract class BreakpointSearch {
   }
 }
 
+/**
+ * Searches all outFiles once, and answers all queries from that mapping.
+ */
 @injectable()
 export class GlobalBreakpointSearch extends BreakpointSearch {
   private sourcePathToCompiled?: Promise<MetadataMap>;
@@ -222,44 +225,6 @@ export class GlobalBreakpointSearch extends BreakpointSearch {
       `BreakpointsPredictor.createInitialMapping`,
       () => this.createSharedMapping(),
     );
-  }
-}
-
-/**
- * Breakpoint search that only
- */
-@injectable()
-export class TargetedBreakpointSearch extends BreakpointSearch {
-  private readonly sourcePathToCompiled = new Map<string, Promise<MetadataMap>>();
-
-  /**
-   * @inheritdoc
-   */
-  public override async getMetadataForPaths(sourcePaths: readonly string[]) {
-    const existing = sourcePaths.map(sp => this.sourcePathToCompiled.get(sp));
-    const toFind = sourcePaths.map((_, i) => i).filter(i => !existing[i]);
-
-    // if some paths have not been found yet, do one operation to find all of them
-    if (toFind.length) {
-      const spSet = new Set(toFind.map(i => fixDriveLetterAndSlashes(sourcePaths[i])));
-      const entry = this.createMapping({
-        filter: (_, meta) => !meta || meta.sources.some(s => spSet.has(s.resolvedPath)),
-      });
-      for (const i of toFind) {
-        this.sourcePathToCompiled.set(sourcePaths[i], entry);
-        existing[i] = entry;
-      }
-    }
-
-    const r = await Promise.all(
-      existing.map(async (entry, i) => {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        const map: MetadataMap = await entry!;
-        return map.get(sourcePaths[i]);
-      }),
-    );
-
-    return r;
   }
 }
 
@@ -297,13 +262,6 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
   private readonly predictedLocations = new Map<string, IWorkspaceLocation[]>();
   private readonly pendingPredictions = new Map<string, Promise<void>>();
   private readonly longParseEmitter = new EventEmitter<void>();
-
-  /**
-   * If set, when asked for breakpoints for a path, the breakpoint predictor
-   * will not re-scan all files, but only look at new files or files where
-   * it's known a given source correlated to.
-   */
-  public targetedMode = false;
 
   /**
    * Event that fires if it takes a long time to predict sourcemaps.
