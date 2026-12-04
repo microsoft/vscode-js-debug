@@ -123,9 +123,34 @@ export const defaultPathMappingResolver: PathMappingResolver = async (
       pattern = '/' + pattern;
     }
 
-    if (pathMappingPatternMatchesPath(pattern, scriptUrlPath)) {
-      return toClientPath(pattern, mappingRHS, scriptUrlPath);
+    const wildcard = pathMappingWildcardIndex(pattern);
+    if (wildcard < 0) {
+      if (pathMappingPatternMatchesPath(pattern, scriptUrlPath)) {
+        return toClientPath(pattern, mappingRHS, scriptUrlPath);
+      }
+      continue;
     }
+
+    const segment = scriptUrlPath.split('/')[wildcard];
+    if (!segment) {
+      continue;
+    }
+    const matched = pattern.split('/');
+    matched[wildcard] = segment;
+    const matchedPattern = matched.join('/');
+    if (!pathMappingPatternMatchesPath(matchedPattern, scriptUrlPath)) {
+      continue;
+    }
+
+    const localSegment = decodeURIComponent(segment);
+    if (localSegment === '.' || localSegment === '..' || /[\\/]/.test(localSegment)) {
+      continue;
+    }
+    const localPath = mappingRHS.replace(
+      /(^|[\\/])\*(?=[\\/]|$)/,
+      (_, boundary: string) => boundary + localSegment,
+    );
+    return toClientPath(matchedPattern, localPath, scriptUrlPath);
   }
 
   return '';
@@ -177,6 +202,13 @@ export const moduleAwarePathMappingResolver =
     // the package root as the sourceRoot.
     return explicit || implicit;
   };
+
+/** Returns the position of a single '*' directory segment in a URL prefix. */
+export function pathMappingWildcardIndex(pattern: string): number {
+  const parts = pattern.split('/');
+  const index = parts.indexOf('*');
+  return index >= 0 && index === parts.lastIndexOf('*') ? index : -1;
+}
 
 function pathMappingPatternMatchesPath(pattern: string, scriptPath: string): boolean {
   if (pattern === scriptPath) {
