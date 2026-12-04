@@ -18,6 +18,7 @@ import {
   defaultPathMappingResolver,
   getComputedSourceRoot,
   getFullSourceEntry,
+  pathMappingWildcardIndex,
 } from '../../common/sourceMaps/sourceMapResolutionUtils';
 import { IUrlResolution } from '../../common/sourcePathResolver';
 import * as utils from '../../common/urlUtils';
@@ -59,16 +60,59 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
   }
 
   /** @override */
-  private absolutePathToUrlPath(absolutePath: string): { url: string; needsWildcard: boolean } {
+  private absolutePathToUrlPath(
+    absolutePath: string,
+  ): { url: string; needsWildcard: boolean; segmentMarker?: string } {
     absolutePath = path.normalize(absolutePath);
     const { baseUrl, pathMapping } = this.options;
-    const defaultMapping = ['/', pathMapping['/']] as const;
-    const bestMatch = Object.entries(pathMapping)
-      .sort(
-        ([p1, directoryA], [p2, directoryB]) =>
-          directoryB.length - directoryA.length || p2.length - p1.length,
-      )
-      .find(([, directory]) => isSubpathOrEqualTo(directory, absolutePath)) || defaultMapping;
+    let bestMatch: readonly [string, string] = ['/', pathMapping['/']];
+    let segmentMarker: string | undefined;
+    const sortedMappings = Object.entries(pathMapping).sort(
+      ([p1, directoryA], [p2, directoryB]) =>
+        directoryB.length - directoryA.length || p2.length - p1.length,
+    );
+
+    for (const [prefix, directory] of sortedMappings) {
+      const wildcard = pathMappingWildcardIndex(prefix);
+      if (wildcard < 0) {
+        if (isSubpathOrEqualTo(directory, absolutePath)) {
+          bestMatch = [prefix, directory];
+          break;
+        }
+        continue;
+      }
+
+      const local = path.normalize(directory).split(path.sep);
+      const localWildcard = local.indexOf('*');
+      let segment: string;
+      if (localWildcard < 0) {
+        if (!isSubpathOrEqualTo(directory, absolutePath)) {
+          continue;
+        }
+
+        // A numeric placeholder survives URL encoding and regex escaping unchanged.
+        // Pick one not present in the URL or suffix, then replace it with a segment match.
+        segment = '000000000000';
+        while ([baseUrl ?? '', prefix, absolutePath].some(value => value.includes(segment))) {
+          segment += '7';
+        }
+        segmentMarker = segment;
+      } else {
+        segment = absolutePath.split(path.sep)[localWildcard];
+        if (!segment || localWildcard !== local.lastIndexOf('*')) {
+          continue;
+        }
+        local[localWildcard] = segment;
+        if (!isSubpathOrEqualTo(local.join(path.sep), absolutePath)) {
+          continue;
+        }
+      }
+
+      const remote = prefix.split('/');
+      remote[wildcard] = encodeURIComponent(segment);
+      bestMatch = [remote.join('/'), local.join(path.sep)];
+      break;
+    }
     if (!bestMatch) {
       return { url: utils.absolutePathToFileUrl(absolutePath), needsWildcard: false };
     }
@@ -87,10 +131,14 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     }
 
     if (!baseUrl && !utils.isValidUrl(urlPath)) {
-      return { url: urlPath, needsWildcard: true };
+      return { url: urlPath, needsWildcard: true, segmentMarker };
     }
 
-    return { url: utils.completeUrlEscapingRoot(baseUrl, urlPath), needsWildcard: false };
+    return {
+      url: utils.completeUrlEscapingRoot(baseUrl, urlPath),
+      needsWildcard: false,
+      segmentMarker,
+    };
   }
 
   public async urlToAbsolutePath({ url, map }: IUrlResolution): Promise<string | undefined> {
@@ -263,7 +311,10 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
       endRegexEscape += wildcardHostname.length;
     }
 
-    const urlRegex = urlToRegex(url, [startRegexEscape, endRegexEscape]);
+    let urlRegex = urlToRegex(url, [startRegexEscape, endRegexEscape]);
+    if (transform.segmentMarker) {
+      urlRegex = urlRegex.replaceAll(transform.segmentMarker, '[^/?#]+');
+    }
     return transform.needsWildcard
       ? `${urlToRegex(utils.absolutePathToFileUrl(absolutePath))}|${urlRegex}`
       : urlRegex;
