@@ -366,7 +366,7 @@ export class DebugAdapter implements IDisposable {
    */
   public skipBreakpointIds(used: readonly number[]) {
     if (used.length) {
-      this.breakpointIdCounter.skipPast(Math.max(...used));
+      this.breakpointIdCounter.skipPast(used.reduce((a, b) => Math.max(a, b)));
     }
   }
 
