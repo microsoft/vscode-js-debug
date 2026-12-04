@@ -1,0 +1,11 @@
+Evaluating: 'try { throwError() } catch (e) { console.error(e.stack) }'
+stderr> Error
+    at throwError (${workspaceFolder}/web/browserify/module1.ts:6:9)
+    at <anonymous>:1:7
+
+stderr>
+> Error
+    at throwError (${workspaceFolder}/web/browserify/module1.ts:6:9)
+    at <anonymous>:1:7
+stderr>     <anonymous> @ <eval>/VM<xx>:1:42
+
