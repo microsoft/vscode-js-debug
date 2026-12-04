@@ -6,6 +6,7 @@ import { existsSync } from 'fs';
 import * as os from 'os';
 import { join } from 'path';
 import { Worker } from 'worker_threads';
+import { RecentMemo } from '../recentMemo';
 import { fsWorkerMarker, FsWorkerRequest, FsWorkerResponse, IFsWorkerResults } from './fsWorker';
 import {
   CompiledFileSourceMap,
@@ -212,21 +213,47 @@ async function withPool<T>(fn: (pool: FsWorkerPool) => Promise<T>, fallback: () 
   return fallback();
 }
 
-/** {@link skimCompiledFile}, run in a worker if possible. */
+/**
+ * Recent skim results, shared between concurrent searches, such as those in
+ * the sessions of a compound launch config. Keyed by path and a cache key
+ * that changes when the file does.
+ */
+const recentCompiledSkims = new RecentMemo<CompiledFileSourceMap | undefined>(10_000);
+const recentSourceMapSkims = new RecentMemo<ISkimmedSourceMap | undefined>(10_000);
+
+/**
+ * {@link skimCompiledFile}, run in a worker if possible. If a `cacheKey` is
+ * given, results are shared with other recent calls for the same file.
+ */
 export const skimCompiledFileInWorker = (
   path: string,
-): Promise<CompiledFileSourceMap | undefined> =>
-  withPool(
-    pool =>
-      pool.request({ op: 'skimCompiledFile', path }).then(r =>
-        r?.inline ? { ...r, readUrl: () => readSourceMappingUrl(path) } : r
-      ),
-    () => skimCompiledFile(path),
-  );
+  cacheKey?: string | number,
+): Promise<CompiledFileSourceMap | undefined> => {
+  const run = () =>
+    withPool(
+      pool =>
+        pool.request({ op: 'skimCompiledFile', path }).then(r =>
+          r?.inline ? { ...r, readUrl: () => readSourceMappingUrl(path) } : r
+        ),
+      () => skimCompiledFile(path),
+    );
 
-/** {@link skimSourceMapFile}, run in a worker if possible. */
-export const skimSourceMapFileInWorker = (path: string): Promise<ISkimmedSourceMap | undefined> =>
-  withPool(
-    pool => pool.request({ op: 'skimSourceMapFile', path }),
-    () => skimSourceMapFile(path),
-  );
+  return cacheKey === undefined ? run() : recentCompiledSkims.get(`${path}\0${cacheKey}`, run);
+};
+
+/**
+ * {@link skimSourceMapFile}, run in a worker if possible. If a `cacheKey` is
+ * given, results are shared with other recent calls for the same file.
+ */
+export const skimSourceMapFileInWorker = (
+  path: string,
+  cacheKey?: string | number,
+): Promise<ISkimmedSourceMap | undefined> => {
+  const run = () =>
+    withPool(
+      pool => pool.request({ op: 'skimSourceMapFile', path }),
+      () => skimSourceMapFile(path),
+    );
+
+  return cacheKey === undefined ? run() : recentSourceMapSkims.get(`${path}\0${cacheKey}`, run);
+};

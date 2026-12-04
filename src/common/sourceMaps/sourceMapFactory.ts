@@ -143,7 +143,10 @@ export class RootSourceMapFactory implements IRootSourceMapFactory {
       const { sourceMapUrl } = metadata;
       const absolutePath = fileUrlToAbsolutePath(sourceMapUrl);
       const skimmed = absolutePath
-        ? await skimSourceMapFileInWorker(this.pathResolve.rebaseRemoteToLocal(absolutePath))
+        ? await skimSourceMapFileInWorker(
+          this.pathResolve.rebaseRemoteToLocal(absolutePath),
+          metadata.cacheKey,
+        )
         : isDataUri(sourceMapUrl)
         ? skimSourceMap(decodeDataUri(sourceMapUrl))
         : undefined;

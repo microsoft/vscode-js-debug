@@ -89,7 +89,7 @@ export class BasicResourceProvider implements IResourceProvider {
     const parsed = new URL(url);
 
     const isSecure = parsed.protocol !== 'http:';
-    const port = Number(parsed.port) ?? (isSecure ? 443 : 80);
+    const port = Number(parsed.port) || (isSecure ? 443 : 80);
     const options: OptionsOfTextResponseBody = { headers, followRedirect: true };
     if (isSecure && (await isLoopback(url))) {
       options.https = { ...options.https, rejectUnauthorized: false }; // CodeQL [SM03616] Intentional for local development.

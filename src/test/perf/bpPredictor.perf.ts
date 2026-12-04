@@ -12,12 +12,24 @@
  * `cold` deletes any existing cache before running, `warm` reuses the cache
  * written by a previous run. Pass `--runs N` to run N fresh processes and
  * report the median of each metric.
+ *
+ * --repeat additionally times a second session started in the same process
+ * after the first, like a child session or the next launch in the same window.
+ * --touch N bumps the mtime of N compiled files in between, like a rebuild
+ * after an edit, and --noWatch disables file watching.
  */
 
 import 'reflect-metadata';
 
 import { execFileSync } from 'child_process';
-import { promises as fsPromises, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
+import {
+  promises as fsPromises,
+  readdirSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs';
 import * as inspector from 'inspector';
 import { tmpdir } from 'os';
 import * as path from 'path';
@@ -26,7 +38,9 @@ import { parseArgs } from 'util';
 import { BreakpointsPredictor, GlobalBreakpointSearch } from '../../adapter/breakpointPredictor';
 import { BreakpointPredictorCachedState } from '../../adapter/breakpointPredictorCache';
 import { BasicResourceProvider } from '../../adapter/resourceProvider/basicResourceProvider';
+import { SourceMappingIndexes } from '../../adapter/sourceMappingIndex';
 import { OutFiles } from '../../common/fileGlobList';
+import { NodeFileWatcherFactory } from '../../common/fileWatcher';
 import { LocalFsUtils } from '../../common/fsUtils';
 import { Logger } from '../../common/logging/logger';
 import {
@@ -48,6 +62,9 @@ const { values: args } = parseArgs({
     runs: { type: 'string' },
     profile: { type: 'string' },
     sessions: { type: 'string' },
+    repeat: { type: 'boolean' },
+    touch: { type: 'string' },
+    noWatch: { type: 'boolean' },
   },
 });
 
@@ -102,6 +119,9 @@ const launchConfig = {
 } as Partial<AnyLaunchConfiguration> as AnyLaunchConfiguration;
 
 const logger = Logger.null;
+const indexes = new SourceMappingIndexes(
+  args.noWatch ? { watch: () => undefined } : new NodeFileWatcherFactory(),
+);
 
 /** Creates an independent predictor stack, like a top-level debug session would have. */
 const createSession = () => {
@@ -127,6 +147,7 @@ const createSession = () => {
     smFactory,
     resolver,
     cachedState,
+    indexes,
   );
   const predictor = new BreakpointsPredictor(search, outFilesList, logger, smFactory);
   return { predictor, cachedState };
@@ -142,6 +163,26 @@ const post = <T>(session: inspector.Session, method: string, params?: object) =>
   );
 
 const fmtMb = (n: number) => `${(n / 1024 / 1024).toFixed(1)}MB`;
+
+/**
+ * Bumps the mtime of `count` compiled files, including the one for the
+ * predicted source, without changing their contents.
+ */
+const touchCompiledFiles = (count: number) => {
+  if (!count) {
+    return 0;
+  }
+
+  const dir = path.join(root, 'out/vs/base/common');
+  const files = [
+    path.join(dir, path.basename(args.source!).replace(/\.ts$/, '.js')),
+    ...readdirSync(dir).filter(f => f.endsWith('.js')).map(f => path.join(dir, f)),
+  ];
+  const now = new Date();
+  const touched = [...new Set(files)].slice(0, count);
+  touched.forEach(f => utimesSync(f, now, now));
+  return touched.length;
+};
 
 async function main() {
   let peakHeap = 0;
@@ -180,6 +221,25 @@ async function main() {
   await Promise.all([cachedState, ...otherSessions.map(s => s.cachedState)].map(s => s.flush()));
   const t3 = performance.now();
 
+  let repeatMappingMs: number | undefined;
+  if (args.repeat) {
+    const touched = touchCompiledFiles(Number(args.touch ?? 0));
+    // give the watcher a moment to report the changes
+    await new Promise(r => setTimeout(r, 200));
+    const second = createSession();
+    const r0 = performance.now();
+    const repeated = await second.predictor.getPredictionForSource(source);
+    repeatMappingMs = Math.round(performance.now() - r0);
+    if (repeated?.size !== metadata?.size) {
+      throw new Error(`Repeated session found ${repeated?.size} files, expected ${metadata?.size}`);
+    }
+    if (
+      touched && [...(repeated ?? [])].some(m => m.cacheKey !== statSync(m.compiledPath).mtimeMs)
+    ) {
+      throw new Error('Repeated session returned stale metadata');
+    }
+  }
+
   clearInterval(sampler);
   sample();
 
@@ -203,6 +263,7 @@ async function main() {
     mappingMs: Math.round(t1 - t0),
     predictMs: Math.round(t2 - t1),
     storeMs: Math.round(t3 - t2),
+    ...(repeatMappingMs !== undefined ? { repeatMappingMs } : {}),
     matched: metadata?.size ?? 0,
     predicted: predictor.predictedResolvedLocations({
       absolutePath: source,

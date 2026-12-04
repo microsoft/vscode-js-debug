@@ -466,7 +466,7 @@ export class BreakpointManager {
    * and missing breakpoints.
    */
   public async launchBlocker(): Promise<void> {
-    logPerf(this.logger, 'BreakpointManager.launchBlocker', async () => {
+    await logPerf(this.logger, 'BreakpointManager.launchBlocker', async () => {
       if (!this._predictorDisabledForTest) {
         await Promise.all([...this._launchBlocker]);
       }

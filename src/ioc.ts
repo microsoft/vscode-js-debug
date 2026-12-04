@@ -17,7 +17,6 @@ import {
   BreakpointsPredictor,
   GlobalBreakpointSearch,
   IBreakpointsPredictor,
-  TargetedBreakpointSearch,
 } from './adapter/breakpointPredictor';
 import { BreakpointPredictorCachedState } from './adapter/breakpointPredictorCache';
 import { BreakpointManager } from './adapter/breakpoints';
@@ -56,12 +55,14 @@ import { ScriptSkipper } from './adapter/scriptSkipper/implementation';
 import { IScriptSkipper } from './adapter/scriptSkipper/scriptSkipper';
 import { SmartStepper } from './adapter/smartStepping';
 import { SourceContainer } from './adapter/sourceContainer';
+import { SourceMappingIndexes } from './adapter/sourceMappingIndex';
 import { IVueFileMapper, VueFileMapper } from './adapter/vueFileMapper';
 import Cdp from './cdp/api';
 import { ICdpApi } from './cdp/connection';
 import { ObservableMap } from './common/datastructure/observableMap';
 import { DefaultBrowserProvider, IDefaultBrowserProvider } from './common/defaultBrowserProvider';
 import { OutFiles, VueComponentPaths } from './common/fileGlobList';
+import { IFileWatcherFactory, NodeFileWatcherFactory } from './common/fileWatcher';
 import { IFsUtils, LocalAndRemoteFsUtils, LocalFsUtils } from './common/fsUtils';
 import { ILogger } from './common/logging';
 import { Logger } from './common/logging/logger';
@@ -179,10 +180,11 @@ export const createTargetContainer = (
     .toDynamicValue(ctx => ctx.container.get(PerformanceProviderFactory).create())
     .inSingletonScope();
 
-  // nested children only run targeted search
+  // Nested children, such as workers and child processes, can start later
+  // than their parent, so they do their own search to pick up changes.
   if (target.parent()) {
     container.bind(IBreakpointsPredictor).to(BreakpointsPredictor).inSingletonScope();
-    container.bind(BreakpointSearch).to(TargetedBreakpointSearch).inSingletonScope();
+    container.bind(BreakpointSearch).to(GlobalBreakpointSearch).inSingletonScope();
   }
 
   container
@@ -348,6 +350,11 @@ export const createGlobalContainer = (options: {
   }
 
   registerUiComponents(container);
+
+  if (!container.isBound(IFileWatcherFactory)) {
+    container.bind(IFileWatcherFactory).to(NodeFileWatcherFactory).inSingletonScope();
+  }
+  container.bind(SourceMappingIndexes).toSelf().inSingletonScope().onActivation(trackDispose);
 
   return container;
 };

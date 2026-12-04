@@ -24,6 +24,7 @@ import { BrowserSourcePathResolver, IOptions } from '../../targets/browser/brows
 import { testFixturesDir } from '../../test/test';
 
 export const testVueMapper: IVueFileMapper = {
+  configFingerprint: 'test',
   lookup: async url => path.join(testFixturesDir, 'web', 'looked up', url),
   getVueHandling: url =>
     url.includes('lookup.vue')
