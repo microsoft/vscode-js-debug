@@ -184,14 +184,16 @@ class DapSessionManager implements IBinderDelegate {
       throw new Error(`Expected to find pending init for target ${target.id()}`);
     }
 
+    // These ids came from our own counter, before the adapter had one. Skip
+    // them before anything is awaited: the adapter already answers
+    // `setBreakpoints` on this connection while the replay below runs.
+    adapter.skipBreakpointIds(init.setBreakpointsParams.flatMap(p => p.ids));
     if (init.setExceptionBreakpointsParams) {
       await adapter.setExceptionBreakpoints(init.setExceptionBreakpointsParams);
     }
     for (const { params, ids } of init.setBreakpointsParams) {
       await adapter.breakpointManager.setBreakpoints(params, ids);
     }
-    // These ids came from our own counter, before the adapter had one.
-    adapter.skipBreakpointIds(init.setBreakpointsParams.flatMap(p => p.ids));
     await adapter.setCustomBreakpoints({
       xhr: init.xhrBreakpoints,
       ids: init.customBreakpoints,
