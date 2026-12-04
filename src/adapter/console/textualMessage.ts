@@ -92,7 +92,12 @@ export abstract class TextualMessage<T extends { stackTrace?: Cdp.Runtime.StackT
 
     const output = formatResult.result + '\n';
 
-    if (formatResult.usedAllSubs && !args.some(previewAsObject)) {
+    // A stack logged as text, like `console.log(err.stack)`, takes the complex
+    // path too so its locations are source-mapped like an Error's are.
+    if (
+      formatResult.usedAllSubs && !args.some(previewAsObject)
+      && !StackTraceParser.isStackLike(output)
+    ) {
       return { output };
     } else {
       return this.formatComplexStringOutput(thread, output, args, includeStackInVariables);

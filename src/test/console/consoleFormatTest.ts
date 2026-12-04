@@ -485,6 +485,14 @@ describe('console format', () => {
     handle.assertLog();
   });
 
+  itIntegrates('string error traces in source maps', async ({ r }) => {
+    const handle = await r.launchUrlAndLoad('browserify/browserify.html');
+    await handle.logger.evaluateAndLog([
+      'try { throwError() } catch (e) { console.error(e.stack) }',
+    ]);
+    handle.assertLog();
+  });
+
   itIntegrates('adds error traces if they do not exist', async ({ r }) => {
     const handle = await r.launchUrlAndLoad('browserify/browserify.html');
     const output = handle.dap.once('output');
