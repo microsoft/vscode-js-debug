@@ -595,8 +595,7 @@ export interface IChromiumLaunchConfiguration extends IChromiumBaseConfiguration
 
   /**
    * With `extensionPath`, reloads the extension when files in its folder
-   * change, re-attaching to its new service worker. Requires the browser to
-   * be launched without a `port`.
+   * change, re-attaching to its new service worker.
    */
   extensionAutoReload: boolean;
 

@@ -6,7 +6,6 @@ import { expect } from 'chai';
 import * as path from 'path';
 import { upcastPartial } from '../../common/objUtils';
 import { FsPromises } from '../../ioc-extras';
-import { mergeListSwitch } from './browserArgs';
 import {
   createExtensionTargetFilter,
   extensionIdFromManifestKey,
@@ -215,37 +214,5 @@ describe('resolveExtensionPath', () => {
 
   it('is undefined when unset', () => {
     expect(resolveExtensionPath({ extensionPath: null })).to.be.undefined;
-  });
-});
-
-describe('mergeListSwitch', () => {
-  it('adds a switch that is not present', () => {
-    expect(mergeListSwitch(['--foo'], '--load-extension', ['/a'])).to.deep.equal([
-      '--foo',
-      '--load-extension=/a',
-    ]);
-  });
-
-  it('joins with values the user already passed', () => {
-    expect(
-      mergeListSwitch(
-        ['--disable-features=A,B', '--x', '--disable-features=C'],
-        '--disable-features',
-        ['DisableLoadExtensionCommandLineSwitch'],
-      ),
-    ).to.deep.equal(['--x', '--disable-features=A,B,C,DisableLoadExtensionCommandLineSwitch']);
-  });
-
-  it('does not duplicate values', () => {
-    expect(mergeListSwitch(['--load-extension=/a'], '--load-extension', ['/a'])).to.deep.equal([
-      '--load-extension=/a',
-    ]);
-  });
-
-  it('does not touch switches sharing a prefix', () => {
-    expect(mergeListSwitch(['--load-extension-x=1'], '--load-extension', ['/a'])).to.deep.equal([
-      '--load-extension-x=1',
-      '--load-extension=/a',
-    ]);
   });
 });

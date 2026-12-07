@@ -29,7 +29,6 @@ import { ProtocolError } from '../../dap/protocolError';
 import { FS, FsPromises, IInitializeParams, StoragePath } from '../../ioc-extras';
 import { ITelemetryReporter } from '../../telemetry/telemetryReporter';
 import { ILaunchContext, ILauncher, ILaunchResult, IStopMetadata, ITarget } from '../targets';
-import { mergeListSwitch } from './browserArgs';
 import { BrowserSourcePathResolver } from './browserPathResolver';
 import { BrowserTargetManager } from './browserTargetManager';
 import { BrowserTarget, BrowserTargetType } from './browserTargets';
@@ -146,18 +145,17 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
 
     let effectiveRuntimeArgs = runtimeArgs || [];
     if (extensionPath) {
-      effectiveRuntimeArgs = this.usesPipeConnection(port, inspectUri)
-        // Loaded with Extensions.loadUnpacked once connected (see launchCdp),
-        // which branded Chrome 137+ still allows and which reports the ID
-        // the browser actually assigned. The method requires this switch.
-        ? [...effectiveRuntimeArgs, '--enable-unsafe-extension-debugging']
-        // Without the pipe, fall back to the command-line switch, which
-        // branded Chrome 137+ ignores unless re-enabled.
-        : mergeListSwitch(
-          mergeListSwitch(effectiveRuntimeArgs, '--load-extension', [extensionPath]),
-          '--disable-features',
-          ['DisableLoadExtensionCommandLineSwitch'],
-        );
+      // The extension is loaded with Extensions.loadUnpacked once connected
+      // (see loadExtension), which branded Chrome 137+ still allows and which
+      // reports the ID the browser actually assigned. This switch enables the
+      // Extensions domain. The protocol documents that domain as pipe-only, but
+      // it works over --remote-debugging-port too (measured on Chrome 158,
+      // Edge 158 and Chrome for Testing 150), so it is used for both.
+      // --load-extension is deliberately not passed: branded Chrome 158
+      // ignores it even with DisableLoadExtensionCommandLineSwitch, and where
+      // it does work, loadUnpacked then re-installs the extension and restarts
+      // its worker while we attach.
+      effectiveRuntimeArgs = [...effectiveRuntimeArgs, '--enable-unsafe-extension-debugging'];
     }
 
     return await launcher.launch(
@@ -187,11 +185,6 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
         promisedPort,
       },
     );
-  }
-
-  /** Whether the browser will be launched with a pipe CDP transport. */
-  private usesPipeConnection(port: number | undefined, inspectUri: string | null | undefined) {
-    return !port && !inspectUri;
   }
 
   /**
@@ -254,47 +247,25 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
   }
 
   /**
-   * Loads the extension under debug, returning its ID. Over the pipe we load
-   * it ourselves with Extensions.loadUnpacked, which reports the ID the
-   * browser assigned. Otherwise it was loaded with --load-extension and the ID
-   * is computed, from the manifest `key` or else from the very path string we
-   * passed, which Chrome hashes the same way.
+   * Loads the extension under debug with Extensions.loadUnpacked, returning
+   * the ID the browser assigned. Works over the pipe and over a port.
    */
-  private async loadExtension(
-    params: T,
-    extensionPath: string,
-    cdp: CdpConnection,
-  ): Promise<string> {
-    if (this.usesPipeConnection(params.port, params.inspectUri)) {
-      const loaded = await cdp.rootSession().Extensions.loadUnpacked({ path: extensionPath });
-      if (!loaded) {
-        throw new ProtocolError(
-          browserLaunchFailed(
-            new Error(
-              l10n.t(
-                'Could not load the extension from {0}. Check that the folder contains a valid manifest.json, and that the browser supports loading extensions over the Chrome DevTools Protocol.',
-                extensionPath,
-              ),
-            ),
-          ),
-        );
-      }
-
-      return loaded.id;
-    }
-
-    const expected = await resolveExpectedExtensionId(extensionPath, this.fs);
-    if (!expected) {
+  private async loadExtension(extensionPath: string, cdp: CdpConnection): Promise<string> {
+    const loaded = await cdp.rootSession().Extensions.loadUnpacked({ path: extensionPath });
+    if (!loaded) {
       throw new ProtocolError(
         browserLaunchFailed(
           new Error(
-            l10n.t('Could not read the manifest.json of the extension in {0}', extensionPath),
+            l10n.t(
+              'Could not load the extension from {0}. Check that the folder contains a valid manifest.json, and that the browser supports loading extensions over the Chrome DevTools Protocol.',
+              extensionPath,
+            ),
           ),
         ),
       );
     }
 
-    return expected.id;
+    return loaded.id;
   }
 
   /**
@@ -429,7 +400,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     });
 
     const extensionId = params.extensionPath
-      ? await this.loadExtension(params, params.extensionPath, cdp)
+      ? await this.loadExtension(params.extensionPath, cdp)
       : undefined;
 
     // Note: assuming first page is our main target breaks multiple debugging sessions
@@ -479,18 +450,10 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
    * Reloads the extension when its files change. Extensions.loadUnpacked
    * re-installs it from the same path (same ID), which also starts its new
    * service worker; the debugger re-attaches through the normal
-   * target-created flow. The method needs the pipe transport.
+   * target-created flow.
    */
   private startExtensionAutoReload(params: T, cdp: CdpConnection, ctx: ILaunchContext) {
     const extensionPath = params.extensionPath as string;
-    if (!this.usesPipeConnection(params.port, params.inspectUri)) {
-      ctx.dap.output({
-        category: 'stderr',
-        output: l10n.t('extensionAutoReload requires launching the browser without a port') + '\n',
-      });
-      return;
-    }
-
     const profileDir = typeof params.userDataDir === 'string'
       ? [path.resolve(params.userDataDir)]
       : [];
