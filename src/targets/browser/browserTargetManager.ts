@@ -242,6 +242,88 @@ export class BrowserTargetManager implements IDisposable {
   }
 
   /**
+   * Turns on the chrome://extensions developer-mode UI so the unpacked
+   * extension's "service worker" and error links are usable. The API behind
+   * the UI toggle is only exposed on the extensions WebUI page, so this
+   * navigates the launcher's initial blank tab there (or opens a tab when
+   * there is none) and leaves the page open — visible confirmation for the
+   * developer that their extension loaded. Best-effort: failures are logged
+   * and ignored.
+   */
+  public async enableExtensionDeveloperMode(): Promise<void> {
+    try {
+      const targets = await this._browser.Target.getTargets({});
+      const blank = targets?.targetInfos.find(
+        t => t.type === BrowserTargetType.Page && (t.url === 'about:blank' || t.url === ''),
+      );
+
+      const targetId = blank?.targetId;
+      let navigated = false;
+      if (targetId) {
+        const attached = await this._browser.Target.attachToTarget({ targetId, flatten: true });
+        if (attached) {
+          const session = this._connection.createSession(attached.sessionId);
+          try {
+            navigated = !!(await session.Page.navigate({ url: 'chrome://extensions/' }));
+            if (navigated) {
+              await this.toggleDeveloperModeOn(session);
+            }
+          } finally {
+            this._connection.disposeSession(attached.sessionId);
+            await this._browser.Target.detachFromTarget({ sessionId: attached.sessionId });
+          }
+        }
+      }
+
+      // no blank tab to reuse (or it refused the WebUI navigation): open the
+      // page in its own tab instead, and keep it open
+      if (!navigated) {
+        const created = await this._browser.Target.createTarget({ url: 'chrome://extensions/' });
+        if (!created) {
+          return;
+        }
+
+        const attached = await this._browser.Target.attachToTarget({
+          targetId: created.targetId,
+          flatten: true,
+        });
+        if (!attached) {
+          return;
+        }
+
+        const session = this._connection.createSession(attached.sessionId);
+        try {
+          await this.toggleDeveloperModeOn(session);
+        } finally {
+          this._connection.disposeSession(attached.sessionId);
+          await this._browser.Target.detachFromTarget({ sessionId: attached.sessionId });
+        }
+      }
+    } catch (e) {
+      this.logger.info(LogTag.RuntimeTarget, 'Could not enable extension developer mode', {
+        error: e,
+      });
+    }
+  }
+
+  private async toggleDeveloperModeOn(session: Cdp.Api): Promise<void> {
+    // the WebUI may not have loaded far enough to expose the API yet
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const result = await session.Runtime.evaluate({
+        expression:
+          'new Promise(r => chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }, () => r(true)))',
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      if (result?.result.value === true) {
+        this.logger.verbose(LogTag.RuntimeTarget, 'Enabled extension developer mode');
+        return;
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }
+
+  /**
    * Returns a promise that pends until the first target matching the given
    * filter attaches.
    */

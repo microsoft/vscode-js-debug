@@ -593,6 +593,27 @@ export interface IChromiumLaunchConfiguration extends IChromiumBaseConfiguration
    */
   extensionPath: string | null;
 
+  /**
+   * With `extensionPath`, reloads the extension when files in its folder
+   * change, re-attaching to its new service worker. Requires the browser to
+   * be launched without a `port`.
+   */
+  extensionAutoReload: boolean;
+
+  /**
+   * With `extensionPath`, turns on developer mode on the browser's extensions
+   * page and leaves that page open, so the extension's inspection links are
+   * available.
+   */
+  extensionDeveloperMode: boolean;
+
+  /**
+   * Deletes the browser profile before launching, so each session starts from
+   * a clean state. Only applies to profiles the debugger creates for
+   * `extensionPath`; a `userDataDir` you set is never deleted.
+   */
+  ephemeralUserDataDir: boolean;
+
   request: 'launch';
 
   /**
@@ -1030,6 +1051,9 @@ export const chromeLaunchConfigDefaults: IChromeLaunchConfiguration = {
   cleanUp: 'wholeBrowser',
   killBehavior: KillBehavior.Forceful,
   extensionPath: null,
+  extensionAutoReload: false,
+  extensionDeveloperMode: false,
+  ephemeralUserDataDir: false,
 };
 
 export const edgeLaunchConfigDefaults: IEdgeLaunchConfiguration = {

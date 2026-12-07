@@ -911,6 +911,21 @@ const chromeLaunchConfig: IDebugger<IChromeLaunchConfiguration> = {
       description: refString('browser.userDataDir.description'),
       default: true,
     },
+    extensionAutoReload: {
+      type: 'boolean',
+      description: refString('browser.extensionAutoReload.description'),
+      default: false,
+    },
+    extensionDeveloperMode: {
+      type: 'boolean',
+      description: refString('browser.extensionDeveloperMode.description'),
+      default: false,
+    },
+    ephemeralUserDataDir: {
+      type: 'boolean',
+      description: refString('browser.ephemeralUserDataDir.description'),
+      default: false,
+    },
     includeDefaultArgs: {
       type: 'boolean',
       description: refString('browser.includeDefaultArgs.description'),

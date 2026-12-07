@@ -184,6 +184,10 @@ export const extensionProfileDirName = (extensionPath: string, extensionId?: str
   return `js-debug-ext-${id.slice(0, 8)}-${pathHash}`;
 };
 
+/** Whether a directory name is one {@link extensionProfileDirName} produces. */
+export const isExtensionProfileDirName = (name: string) =>
+  /^js-debug-ext-[a-p]{8}-[0-9a-f]{8}$/.test(name);
+
 /** Gets the extension ID from a `chrome-extension://` URL. */
 export const extensionUrlId = (url: string) =>
   url.match(new RegExp(`^chrome-extension://(${extensionIdPattern})/`))?.[1];

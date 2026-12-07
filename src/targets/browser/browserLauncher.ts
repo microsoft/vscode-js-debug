@@ -14,7 +14,7 @@ import { DisposableList } from '../../common/disposable';
 import { EnvironmentVars } from '../../common/environmentVars';
 import { EventEmitter } from '../../common/events';
 import { existsInjected } from '../../common/fsUtils';
-import { ILogger } from '../../common/logging';
+import { ILogger, LogTag } from '../../common/logging';
 import { delay } from '../../common/promiseUtil';
 import { ISourcePathResolver } from '../../common/sourcePathResolver';
 import {
@@ -33,9 +33,11 @@ import { mergeListSwitch } from './browserArgs';
 import { BrowserSourcePathResolver } from './browserPathResolver';
 import { BrowserTargetManager } from './browserTargetManager';
 import { BrowserTarget, BrowserTargetType } from './browserTargets';
+import { ExtensionAutoReloader } from './extensionAutoReload';
 import {
   createExtensionTargetFilter,
   extensionProfileDirName,
+  isExtensionProfileDirName,
   resolveExpectedExtensionId,
   resolveExtensionPath,
 } from './extensionId';
@@ -51,6 +53,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
 {
   private _connectionForTest: CdpConnection | undefined;
   private _targetManager: BrowserTargetManager | undefined;
+  private _extensionReloader: ExtensionAutoReloader | undefined;
   protected _disposables = new DisposableList();
   private _onTerminatedEmitter = new EventEmitter<IStopMetadata>();
   readonly onTerminated = this._onTerminatedEmitter.event;
@@ -70,6 +73,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
    * @inheritdoc
    */
   public dispose() {
+    this._extensionReloader?.dispose();
     this._disposables.dispose();
   }
 
@@ -97,6 +101,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       launchUnelevated: launchUnelevated,
       killBehavior,
       extensionPath,
+      ephemeralUserDataDir,
     }: T,
     dap: Dap.Api,
     cancellationToken: CancellationToken,
@@ -131,6 +136,10 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     fs.mkdirSync(this.storagePath, { recursive: true });
 
     if (resolvedDataDir) {
+      if (ephemeralUserDataDir && extensionPath) {
+        await this.deleteExtensionProfile(resolvedDataDir, dap);
+      }
+
       fs.mkdirSync(resolvedDataDir, { recursive: true });
       resolvedDataDir = fs.realpathSync(resolvedDataDir);
     }
@@ -183,6 +192,58 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
   /** Whether the browser will be launched with a pipe CDP transport. */
   private usesPipeConnection(port: number | undefined, inspectUri: string | null | undefined) {
     return !port && !inspectUri;
+  }
+
+  /**
+   * Deletes a profile the debugger created for an extension, for
+   * `ephemeralUserDataDir`. Any other directory is left alone, since it may be
+   * a real profile. Deletes by renaming first: if a previous browser instance
+   * is still shutting down and holds files in the profile, the rename fails
+   * as a whole and the profile is reused, rather than deleting part of it and
+   * leaving corrupted browser storage behind. Such locks clear within moments,
+   * so this retries briefly.
+   */
+  private async deleteExtensionProfile(profileDir: string, dap: Dap.Api) {
+    if (!isExtensionProfileDirName(path.basename(profileDir))) {
+      dap.output({
+        category: 'stderr',
+        output: l10n.t(
+          'ephemeralUserDataDir only deletes profiles the debugger creates; leaving {0} in place',
+          profileDir,
+        ) + '\n',
+      });
+      return;
+    }
+
+    const doomed = `${profileDir}-deleting`;
+    for (let attempt = 0;; attempt++) {
+      try {
+        fs.rmSync(doomed, { recursive: true, force: true });
+        if (fs.existsSync(profileDir)) {
+          fs.renameSync(profileDir, doomed);
+          fs.rmSync(doomed, { recursive: true, force: true });
+        }
+        return;
+      } catch (e) {
+        if (attempt < 6) {
+          await delay(500);
+          continue;
+        }
+
+        this.logger.warn(LogTag.RuntimeLaunch, 'Could not delete the browser profile', {
+          profileDir,
+          error: e,
+        });
+        dap.output({
+          category: 'stderr',
+          output: l10n.t(
+            'Could not delete the browser profile at {0}; launching with the existing profile',
+            profileDir,
+          ) + '\n',
+        });
+        return;
+      }
+    }
   }
 
   protected async getFilterForTarget(params: T, extensionId?: string) {
@@ -402,7 +463,59 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       }
     }
 
+    if (extensionId && params.extensionDeveloperMode) {
+      // best-effort and not needed for debugging, so not awaited
+      this._targetManager.enableExtensionDeveloperMode();
+    }
+
+    if (params.extensionPath && params.extensionAutoReload) {
+      this.startExtensionAutoReload(params, cdp, ctx);
+    }
+
     return mainTarget;
+  }
+
+  /**
+   * Reloads the extension when its files change. Extensions.loadUnpacked
+   * re-installs it from the same path (same ID), which also starts its new
+   * service worker; the debugger re-attaches through the normal
+   * target-created flow. The method needs the pipe transport.
+   */
+  private startExtensionAutoReload(params: T, cdp: CdpConnection, ctx: ILaunchContext) {
+    const extensionPath = params.extensionPath as string;
+    if (!this.usesPipeConnection(params.port, params.inspectUri)) {
+      ctx.dap.output({
+        category: 'stderr',
+        output: l10n.t('extensionAutoReload requires launching the browser without a port') + '\n',
+      });
+      return;
+    }
+
+    const profileDir = typeof params.userDataDir === 'string'
+      ? [path.resolve(params.userDataDir)]
+      : [];
+    const rootSession = cdp.rootSession();
+    this._extensionReloader?.dispose();
+    this._extensionReloader = new ExtensionAutoReloader(
+      extensionPath,
+      profileDir,
+      async () => {
+        const result = await rootSession.Extensions.loadUnpacked({ path: extensionPath });
+        ctx.dap.output(
+          result
+            ? {
+              category: 'console',
+              output: l10n.t('Reloaded browser extension from {0}', extensionPath) + '\n',
+            }
+            : {
+              category: 'stderr',
+              output: l10n.t('Could not reload the browser extension from {0}', extensionPath)
+                + '\n',
+            },
+        );
+      },
+      this.logger,
+    );
   }
 
   /**
