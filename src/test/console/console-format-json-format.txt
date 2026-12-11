@@ -1,0 +1,9 @@
+Evaluating: 'console.log('%s: %s %j', 'id', 'Request headers', { host: 'localhost', ports: [80] })'
+stdout> id: Request headers {"host":"localhost","ports":[80]}
+
+Evaluating: 'console.log('%j %j %j %j', 'str', 42, undefined, null)'
+stdout> "str" 42 undefined null
+
+Evaluating: 'const circular = {}; circular.self = circular; console.log('%j', circular)'
+stdout> [Circular]
+
