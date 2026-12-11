@@ -7,7 +7,7 @@ import Cdp from '../../cdp/api';
 import { once } from '../../common/objUtils';
 import { StackTraceParser } from '../../common/stackTraceParser';
 import Dap from '../../dap/api';
-import { formatMessage } from '../messageFormat';
+import { formatMessage, tokenizeFormatString } from '../messageFormat';
 import { messageFormatters, previewAsObject } from '../objectPreview';
 import { AnyObject } from '../objectPreview/betterTypes';
 import { IUiLocation } from '../source';
@@ -155,11 +155,40 @@ class DefaultMessage extends TextualMessage<Cdp.Runtime.ConsoleAPICalledEvent> {
    * @override
    */
   public async toDap(thread: Thread): Promise<Dap.OutputEventParams> {
+    await this.stringifyJsonArgs(thread);
     return {
       category: this.category,
       ...(await this.formatDefaultString(thread, this.event.args, this.includeStack)),
       ...(await this.getUiLocation(thread)),
     };
+  }
+
+  /**
+   * Replaces arguments substituted by `%j` with their JSON string, like Node does.
+   */
+  private async stringifyJsonArgs(thread: Thread) {
+    const [format, ...subs] = this.event.args;
+    if (format?.type !== 'string') {
+      return;
+    }
+
+    const indexes = tokenizeFormatString(format.value, [...messageFormatters.keys()]).flatMap(t =>
+      t.type === 'specifier' && t.specifier === 'j' && t.substitutionIndex < subs.length
+        ? [t.substitutionIndex]
+        : []
+    );
+    await Promise.all(indexes.map(async i => {
+      const { objectId, value, unserializableValue } = subs[i];
+      const result = await thread.cdp().Runtime.callFunctionOn({
+        executionContextId: this.event.executionContextId,
+        functionDeclaration:
+          'function(v){try{return String(JSON.stringify(v))}catch{return "[Circular]"}}',
+        arguments: [{ objectId, value, unserializableValue }],
+      });
+      if (result) {
+        this.event.args[i + 1] = result.result;
+      }
+    }));
   }
 }
 
