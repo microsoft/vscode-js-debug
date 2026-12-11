@@ -4,7 +4,7 @@ This changelog records changes to stable releases since 1.50.2. "TBA" changes he
 
 ## Unreleased
 
-Nothing, yet
+- fix: only show the pretty print editor action in JavaScript editors ([vscode#242057](https://github.com/microsoft/vscode/issues/242057))
 
 ## 1.151 (December 2026)
 
