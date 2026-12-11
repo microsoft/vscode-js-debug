@@ -15,6 +15,7 @@ import { ILinkedBreakpointLocation } from '../ui/linkedBreakpointLocation';
 import { BlazorSourcePathResolver } from './browser/blazorSourcePathResolver';
 import { baseURL } from './browser/browserLaunchParams';
 import { BrowserSourcePathResolver } from './browser/browserPathResolver';
+import { resolveExtensionPath } from './browser/extensionId';
 import { NodeSourcePathResolver } from './node/nodeSourcePathResolver';
 
 export interface ISourcePathResolverFactory {
@@ -92,6 +93,7 @@ export class SourcePathResolverFactory implements ISourcePathResolverFactory {
           sourceMapOverrides: c.sourceMapPathOverrides,
           clientID: this.initializeParams.clientID,
           remoteFilePrefix: c.__remoteFilePrefix,
+          extensionPath: resolveExtensionPath(c),
         },
         logger,
       );

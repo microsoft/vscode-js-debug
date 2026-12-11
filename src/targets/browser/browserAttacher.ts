@@ -12,7 +12,7 @@ import { WebSocketTransport } from '../../cdp/webSocketTransport';
 import { CancellationTokenSource, NeverCancelled } from '../../common/cancellation';
 import { DebugType } from '../../common/contributionUtils';
 import { EventEmitter, IDisposable } from '../../common/events';
-import { ILogger } from '../../common/logging';
+import { ILogger, LogTag } from '../../common/logging';
 import { delay } from '../../common/promiseUtil';
 import { ISourcePathResolver } from '../../common/sourcePathResolver';
 import {
@@ -24,11 +24,21 @@ import { AnyChromiumAttachConfiguration, AnyLaunchConfiguration } from '../../co
 import Dap from '../../dap/api';
 import { browserAttachFailed, createSilentError, targetPageNotFound } from '../../dap/errors';
 import { ProtocolError } from '../../dap/protocolError';
-import { VSCodeApi } from '../../ioc-extras';
+import { FS, FsPromises, VSCodeApi } from '../../ioc-extras';
 import { ITelemetryReporter } from '../../telemetry/telemetryReporter';
 import { ILaunchContext, ILauncher, ILaunchResult, IStopMetadata, ITarget } from '../targets';
+import { BrowserSourcePathResolver } from './browserPathResolver';
 import { BrowserTargetManager } from './browserTargetManager';
 import { BrowserTargetType } from './browserTargets';
+import {
+  createExtensionTargetFilter,
+  extensionUrlId,
+  findBackgroundCandidates,
+  isSameExtensionManifest,
+  readExtensionManifest,
+  resolveExpectedExtensionId,
+  resolveExtensionPath,
+} from './extensionId';
 import * as launcher from './launcher';
 import { findDevToolsActivePortEndpoint } from './spawn/endpoints';
 
@@ -51,6 +61,7 @@ export class BrowserAttacher<
   constructor(
     @inject(ILogger) protected readonly logger: ILogger,
     @inject(ISourcePathResolver) private readonly pathResolver: ISourcePathResolver,
+    @inject(FS) private readonly fs: FsPromises,
     @optional() @inject(VSCodeApi) private readonly vscode?: typeof vscodeType,
   ) {}
 
@@ -89,7 +100,11 @@ export class BrowserAttacher<
       return { blockSessionTermination: false };
     }
 
-    this._lastLaunchParams = { ...params, timeout: Infinity } as T;
+    this._lastLaunchParams = {
+      ...params,
+      extensionPath: resolveExtensionPath(params) ?? null,
+      timeout: Infinity,
+    } as T;
 
     await this.attemptToAttach(this._lastLaunchParams, context);
     return { blockSessionTermination: true };
@@ -164,21 +179,140 @@ export class BrowserAttacher<
     });
     targetManager.onTargetRemoved(() => {
       this._onTargetListChangedEmitter.fire();
-      if (!targetManager.targetList().length && this.closeWhenTargetsEmpty) {
+      // For extension debugging an empty target list is a normal, transient
+      // state (idle worker, closed popup); stay attached and wait for the
+      // next target instead of ending the session.
+      if (
+        !targetManager.targetList().length && this.closeWhenTargetsEmpty && !params.extensionPath
+      ) {
         // graceful exit
         this._onTerminatedEmitter.fire({ killed: true, code: 0 });
         this._connection?.close();
       }
     });
 
+    let filter: TargetFilter;
+    if (params.extensionPath) {
+      const extensionId = await this.findAttachedExtension(
+        targetManager,
+        connection,
+        params.extensionPath,
+      );
+      if (!extensionId) {
+        return;
+      }
+      if (this.pathResolver instanceof BrowserSourcePathResolver) {
+        this.pathResolver.pinExtensionId(extensionId);
+      }
+      filter = createExtensionTargetFilter(extensionId);
+    } else {
+      filter = await this.getTargetFilter(targetManager, params);
+    }
+    const waitForTarget = targetManager.waitForMainTarget(filter);
+
     const result = await Promise.race([
-      targetManager.waitForMainTarget(await this.getTargetFilter(targetManager, params)),
+      waitForTarget,
       delay(params.timeout).then(() => {
         throw new ProtocolError(targetPageNotFound());
       }),
     ]);
 
     return typeof result === 'string' ? result : undefined;
+  }
+
+  /**
+   * Finds the ID of the extension under debug in a browser someone else
+   * launched, waiting until it can be confirmed. The ID computed from the
+   * manifest `key` is exact. Without a key it depends on how the launching tool
+   * spelled the path, so it counts only once a target with that ID exists;
+   * otherwise the extension is looked for among extensions whose background
+   * script matches the manifest's, running or registered but stopped (workers
+   * idle out within seconds of launch), each woken and confirmed by its
+   * manifest, since unrelated extensions -- including the browser's own --
+   * can share a script name. Retries while the connection is open, since the
+   * extension may not have started yet. Returns undefined if never confirmed.
+   */
+  private async findAttachedExtension(
+    manager: BrowserTargetManager,
+    connection: CdpConnection,
+    extensionPath: string,
+  ): Promise<string | undefined> {
+    const expected = await resolveExpectedExtensionId(extensionPath, this.fs);
+    if (!expected) {
+      this.logger.warn(LogTag.RuntimeTarget, 'Could not read the extension manifest', {
+        extensionPath,
+      });
+      return undefined;
+    }
+
+    if (expected.exact) {
+      await manager.wakeExtensionServiceWorker(expected.id);
+      return expected.id;
+    }
+
+    const manifest = await readExtensionManifest(extensionPath, this.fs);
+    const mismatched = new Set<string>();
+    while (!connection.isClosed()) {
+      await manager.wakeExtensionServiceWorker(expected.id);
+      if (await this.waitForExtensionTarget(manager, expected.id)) {
+        return expected.id;
+      }
+
+      const registered = (await manager.getExtensionWorkerScripts()).map(url => ({
+        type: BrowserTargetType.ServiceWorker as string,
+        url,
+      }));
+      const candidates = findBackgroundCandidates(
+        [...(await manager.getCandiateInfo()), ...registered],
+        manifest?.background,
+      );
+
+      for (const candidate of candidates) {
+        const id = extensionUrlId(candidate.url) as string;
+        if (id === expected.id || mismatched.has(id)) {
+          continue;
+        }
+
+        await manager.wakeExtensionServiceWorker(id);
+        const target = await this.waitForExtensionTarget(manager, id);
+        if (!target) {
+          continue;
+        }
+
+        const loaded = await manager.getExtensionManifest(target.targetId);
+        if (manifest && isSameExtensionManifest(manifest, loaded)) {
+          this.logger.info(LogTag.RuntimeTarget, 'Extension was loaded with a different ID', {
+            expected: expected.id,
+            id,
+          });
+          return id;
+        }
+
+        if (loaded) {
+          mismatched.add(id);
+        }
+      }
+
+      await delay(1000);
+    }
+
+    return undefined;
+  }
+
+  /** Waits briefly for a target of the given extension to exist. */
+  private async waitForExtensionTarget(manager: BrowserTargetManager, id: string) {
+    for (let i = 0; i < 8; i++) {
+      const target = (await manager.getCandiateInfo()).find(t =>
+        (t.type === BrowserTargetType.ServiceWorker || t.type === BrowserTargetType.Page)
+        && extensionUrlId(t.url) === id
+      );
+      if (target) {
+        return target;
+      }
+      await delay(250);
+    }
+
+    return undefined;
   }
 
   /**

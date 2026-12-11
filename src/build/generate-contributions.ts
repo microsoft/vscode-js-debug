@@ -34,6 +34,7 @@ import {
   IChromeAttachConfiguration,
   IChromeLaunchConfiguration,
   IChromiumBaseConfiguration,
+  IChromiumLaunchConfiguration,
   IEdgeAttachConfiguration,
   IEdgeLaunchConfiguration,
   IEditorBrowserAttachConfiguration,
@@ -804,11 +805,22 @@ const chromiumBaseConfigurationAttributes: ConfigurationAttributes<IChromiumBase
   },
 };
 
+const extensionPathAttribute: ConfigurationAttributes<
+  Pick<IChromiumLaunchConfiguration, 'extensionPath'>
+> = {
+  extensionPath: {
+    type: ['string', 'null'],
+    description: refString('browser.extensionPath.description'),
+    default: null,
+  },
+};
+
 /**
  * Shared Chrome attach.
  */
 const chromiumAttachConfigurationAttributes: ConfigurationAttributes<IChromeAttachConfiguration> = {
   ...chromiumBaseConfigurationAttributes,
+  ...extensionPathAttribute,
   address: {
     type: 'string',
     description: refString('browser.address.description'),
@@ -868,9 +880,21 @@ const chromeLaunchConfig: IDebugger<IChromeLaunchConfiguration> = {
         webRoot: '^"${2:\\${workspaceFolder\\}}"',
       },
     },
+    {
+      label: refString('chrome.launch.extension.label'),
+      description: refString('chrome.launch.extension.description'),
+      body: {
+        type: DebugType.Chrome,
+        request: 'launch',
+        name: 'Launch Chrome Extension',
+        extensionPath: '^"${1:\\${workspaceFolder\\}}"',
+        webRoot: '^"${2:\\${workspaceFolder\\}}"',
+      },
+    },
   ],
   configurationAttributes: {
     ...chromiumBaseConfigurationAttributes,
+    ...extensionPathAttribute,
     port: {
       type: 'number',
       description: refString('browser.launch.port.description'),
@@ -886,6 +910,21 @@ const chromeLaunchConfig: IDebugger<IChromeLaunchConfiguration> = {
       type: ['string', 'boolean'],
       description: refString('browser.userDataDir.description'),
       default: true,
+    },
+    extensionAutoReload: {
+      type: 'boolean',
+      description: refString('browser.extensionAutoReload.description'),
+      default: false,
+    },
+    extensionDeveloperMode: {
+      type: 'boolean',
+      description: refString('browser.extensionDeveloperMode.description'),
+      default: false,
+    },
+    ephemeralUserDataDir: {
+      type: 'boolean',
+      description: refString('browser.ephemeralUserDataDir.description'),
+      default: false,
     },
     includeDefaultArgs: {
       type: 'boolean',

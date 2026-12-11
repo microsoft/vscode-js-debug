@@ -160,6 +160,79 @@ describe('BrowserPathResolver', () => {
     }
   }
 
+  describe('extensions', () => {
+    const extensionPath = path.join(testFixturesDir, 'ext');
+    const extId = 'abcdefghijklmnopabcdefghijklmnop';
+    const otherId = 'ponmlkjihgfedcbaponmlkjihgfedcba';
+    const resolver = () =>
+      new BrowserSourcePathResolver(
+        testVueMapper,
+        fsUtils,
+        {
+          workspaceFolder: testFixturesDir,
+          pathMapping: { '/': path.join(testFixturesDir, 'web') },
+          clientID: 'vscode',
+          sourceMapOverrides: {},
+          localRoot: null,
+          remoteRoot: null,
+          resolveSourceMapLocations: null,
+          remoteFilePrefix: undefined,
+          extensionPath,
+        },
+        Logger.null,
+      );
+
+    const matches = (regex: string | undefined, url: string) => new RegExp(regex!).test(url);
+
+    it('maps extension URLs of any ID to disk before the ID is known', async () => {
+      expect(
+        await resolver().urlToAbsolutePath({ url: `chrome-extension://${extId}/lib/a%20b.js` }),
+      ).to.equal(path.join(extensionPath, 'lib', 'a b.js'));
+    });
+
+    it('maps only the pinned ID once known', async () => {
+      const r = resolver();
+      r.pinExtensionId(extId);
+      expect(await r.urlToAbsolutePath({ url: `chrome-extension://${extId}/a.js` })).to.equal(
+        path.join(extensionPath, 'a.js'),
+      );
+      expect(await r.urlToAbsolutePath({ url: `chrome-extension://${otherId}/a.js` })).to.not
+        .equal(path.join(extensionPath, 'a.js'));
+    });
+
+    it('does not map the bare extension origin', async () => {
+      expect(await resolver().urlToAbsolutePath({ url: `chrome-extension://${extId}/` })).to.not
+        .equal(path.join(extensionPath, 'index.html'));
+    });
+
+    it('matches files in the extension to its URLs, for breakpoints', () => {
+      const regex = resolver().absolutePathToUrlRegexp(path.join(extensionPath, 'lib', 'bg.js'));
+      expect(matches(regex, `chrome-extension://${extId}/lib/bg.js`)).to.be.true;
+      expect(matches(regex, `chrome-extension://${otherId}/lib/bg.js`)).to.be.true;
+      expect(matches(regex, `chrome-extension://${extId}/lib/other.js`)).to.be.false;
+    });
+
+    it('matches only the pinned ID once known', () => {
+      const r = resolver();
+      r.pinExtensionId(extId);
+      const regex = r.absolutePathToUrlRegexp(path.join(extensionPath, 'bg.js'));
+      expect(matches(regex, `chrome-extension://${extId}/bg.js`)).to.be.true;
+      expect(matches(regex, `chrome-extension://${otherId}/bg.js`)).to.be.false;
+    });
+
+    it('leaves files outside the extension alone', () => {
+      const regex = resolver().absolutePathToUrlRegexp(path.join(testFixturesDir, 'web', 'a.js'));
+      expect(regex).to.not.contain('chrome-extension');
+    });
+
+    it('keeps the resolution fingerprint when the ID is pinned', () => {
+      const r = resolver();
+      const before = r.resolutionFingerprint;
+      r.pinExtensionId(extId);
+      expect(r.resolutionFingerprint).to.equal(before);
+    });
+  });
+
   describe('absolutePathToUrl', () => {
     const resolver = (options: Partial<IOptions> = {}) =>
       new BrowserSourcePathResolver(

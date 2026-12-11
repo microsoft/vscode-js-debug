@@ -24,12 +24,15 @@ import * as utils from '../../common/urlUtils';
 import { urlToRegex } from '../../common/urlUtils';
 import { PathMapping } from '../../configuration';
 import { ISourcePathResolverOptions, SourcePathResolverBase } from '../sourcePathResolver';
+import { extensionOriginRegexSource } from './extensionId';
 
 export interface IOptions extends ISourcePathResolverOptions {
   baseUrl?: string;
   pathMapping: PathMapping;
   clientID: string | undefined;
   remoteFilePrefix: string | undefined;
+  /** Absolute path of the unpacked browser extension under debug. */
+  extensionPath?: string;
 }
 
 const enum Suffix {
@@ -56,6 +59,17 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
    */
   public override get resolutionFingerprint(): string | undefined {
     return `${super.resolutionFingerprint}:${this.vueMapper.configFingerprint}`;
+  }
+
+  /**
+   * ID of the extension under debug, once known. Kept out of the options so
+   * that learning it doesn't change the resolution fingerprint mid-session.
+   */
+  private extensionId?: string;
+
+  /** Pins the extension ID so resolution only accepts that exact origin. */
+  public pinExtensionId(id: string) {
+    this.extensionId = id;
   }
 
   /** @override */
@@ -114,6 +128,15 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     // any source map overrides now (fixes vscode#204784) and before file
     // URIs (vscode-dwarf-debugging-ext#7)
     url = this.sourceMapOverrides.apply(url);
+
+    // Map chrome-extension://<id>/path to extensionPath/path, for the pinned
+    // ID once known, else for any ID so resolution works before we attach.
+    if (this.options.extensionPath) {
+      const match = new RegExp(`^${extensionOriginRegexSource(this.extensionId)}(.+)`).exec(url);
+      if (match) {
+        return path.join(this.options.extensionPath, decodeURIComponent(match[1]));
+      }
+    }
 
     // If we have a file URL, we know it's absolute already and points
     // to a location on disk.
@@ -241,6 +264,23 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
    * @override
    */
   public absolutePathToUrlRegexp(absolutePath: string) {
+    const webRegex = this.absolutePathToWebUrlRegexp(absolutePath);
+    const { extensionPath } = this.options;
+    if (!extensionPath || !isSubpathOrEqualTo(extensionPath, path.normalize(absolutePath))) {
+      return webRegex;
+    }
+
+    // The extension's own files are served from chrome-extension://<id>/.
+    const urlPath = decodeURIComponent(
+      utils.platformPathToUrlPath(path.relative(extensionPath, absolutePath)),
+    );
+    const extensionRegex = extensionOriginRegexSource(this.extensionId)
+      + utils.charRangeToUrlReGroup(urlPath, 0, urlPath.length, true)
+      + '($|\\?)';
+    return `${extensionRegex}|${webRegex}`;
+  }
+
+  private absolutePathToWebUrlRegexp(absolutePath: string) {
     const transform = this.absolutePathToUrlPath(absolutePath);
     let url = transform.url;
 
