@@ -4,21 +4,37 @@
 
 import { promises as fs } from 'fs';
 import { inject, injectable } from 'inversify';
-import * as path from 'path';
+import { basename } from 'path';
 import { Event } from 'vscode';
 import { EventEmitter } from '../common/events';
 import { OutFiles } from '../common/fileGlobList';
 import { ILogger, LogTag } from '../common/logging';
-import { fixDriveLetterAndSlashes } from '../common/pathUtils';
-import { ISourceMapMetadata } from '../common/sourceMaps/sourceMap';
+import { inlineSourceMapUrl, ISourceMapSources } from '../common/sourceMaps/sourceMap';
 import { ISourceMapFactory } from '../common/sourceMaps/sourceMapFactory';
-import { ISearchStrategy, ISourcemapStreamOptions } from '../common/sourceMaps/sourceMapRepository';
+import {
+  DiscoveredSourceMap,
+  discoverSourceMap,
+  ISearchStateCache,
+  ISearchStrategy,
+} from '../common/sourceMaps/sourceMapRepository';
+import { readSourceMappingUrl } from '../common/sourceMaps/sourceMapSkim';
 import { ISourcePathResolver } from '../common/sourcePathResolver';
-import { getOptimalCompiledPosition, parseSourceMappingUrl } from '../common/sourceUtils';
+import { getOptimalCompiledPosition } from '../common/sourceUtils';
 import * as urlUtils from '../common/urlUtils';
-import { AnyLaunchConfiguration } from '../configuration';
 import Dap from '../dap/api';
 import { logPerf } from '../telemetry/performance';
+import {
+  BreakpointPredictorCachedState,
+  ICompiledFileInfo,
+  IDiscoveredSource,
+} from './breakpointPredictorCache';
+import {
+  DiscoveredMetadata,
+  IIndexRequest,
+  ISourceMappingProvider,
+  SourceMappingIndex,
+  SourceMappingIndexes,
+} from './sourceMappingIndex';
 
 export interface IWorkspaceLocation {
   absolutePath: string;
@@ -26,56 +42,12 @@ export interface IWorkspaceLocation {
   columnNumber: number; // 1-based
 }
 
-// Symbol we we use to keep the inline source map URL in DisoveredMetadata that
-// we create in _this_ session. We have it as a symbol since we don't want to
-// serialize it.
-const InlineSourceMapUrl = Symbol('InlineSourceMapUrl');
-
-type DiscoveredMetadata = Omit<ISourceMapMetadata, 'sourceMapUrl'> & {
-  sourceMapUrl: { [InlineSourceMapUrl]: string } | string;
-  sourceUrl: string;
-  resolvedPath: string;
-};
-type MetadataMap = Map<string, Set<DiscoveredMetadata>>;
+export type { DiscoveredMetadata } from './sourceMappingIndex';
 
 const longPredictionWarning = 10 * 1000;
 
 @injectable()
-export class BreakpointPredictorCachedState<T> {
-  private value: T | undefined;
-  private readonly path?: string;
-
-  constructor(@inject(AnyLaunchConfiguration) launchConfig: AnyLaunchConfiguration) {
-    if (launchConfig.__workspaceCachePath) {
-      this.path = path.join(launchConfig.__workspaceCachePath, 'bp-predict.json');
-    }
-  }
-
-  public async load(): Promise<T | undefined> {
-    if (this.value || !this.path) {
-      return this.value;
-    }
-
-    try {
-      this.value = JSON.parse(await fs.readFile(this.path, 'utf-8'));
-    } catch {
-      // ignored
-    }
-
-    return this.value;
-  }
-
-  public async store(value: T) {
-    this.value = value;
-    if (this.path) {
-      await fs.mkdir(path.dirname(this.path), { recursive: true });
-      await fs.writeFile(this.path, JSON.stringify(value));
-    }
-  }
-}
-
-@injectable()
-export abstract class BreakpointSearch {
+export abstract class BreakpointSearch implements ISourceMappingProvider {
   constructor(
     @inject(OutFiles) private readonly outFiles: OutFiles,
     @inject(ISearchStrategy) private readonly repo: ISearchStrategy,
@@ -84,154 +56,178 @@ export abstract class BreakpointSearch {
     @inject(ISourcePathResolver) private readonly sourcePathResolver:
       | ISourcePathResolver
       | undefined,
-    @inject(BreakpointPredictorCachedState) private readonly state: BreakpointPredictorCachedState<
-      unknown
-    >,
+    @inject(BreakpointPredictorCachedState) private readonly state: BreakpointPredictorCachedState,
+    @inject(SourceMappingIndexes) protected readonly indexes: SourceMappingIndexes,
   ) {}
 
+  /**
+   * Gets compiled files that map to the sources. See {@link IIndexRequest}
+   * for waitRecentChanges.
+   */
   public abstract getMetadataForPaths(
     sourcePaths: readonly string[],
-  ): Promise<(Set<DiscoveredMetadata> | undefined)[]>;
+    awaitRecentChanges?: boolean,
+  ): Promise<(ReadonlySet<DiscoveredMetadata> | undefined)[]>;
 
-  protected async createMapping(
-    opts?: Partial<
-      ISourcemapStreamOptions<{ discovered: DiscoveredMetadata[]; compiledPath: string }, void>
-    >,
-  ): Promise<MetadataMap> {
-    if (this.outFiles.empty) {
-      return new Map();
-    }
-
-    const sourcePathToCompiled: MetadataMap = urlUtils.caseNormalizedMap();
-    const cachedState = await this.state.load();
-
-    try {
-      const { state } = await this.repo.streamChildrenWithSourcemaps<
-        { discovered: DiscoveredMetadata[]; compiledPath: string },
-        void
-      >({
-        files: this.outFiles,
-        processMap: async metadata => {
-          const discovered: DiscoveredMetadata[] = [];
-          const map = await this.sourceMapFactory.load(metadata);
-          for (const url of map.sources) {
-            if (url === null) {
-              continue;
-            }
-
-            const resolvedPath = this.sourcePathResolver
-              ? await this.sourcePathResolver.urlToAbsolutePath({ url, map })
-              : urlUtils.fileUrlToAbsolutePath(url);
-
-            if (!resolvedPath) {
-              continue;
-            }
-
-            discovered.push({
-              ...metadata,
-              sourceMapUrl: urlUtils.isDataUri(metadata.sourceMapUrl)
-                ? { [InlineSourceMapUrl]: metadata.sourceMapUrl }
-                : metadata.sourceMapUrl,
-              resolvedPath,
-              sourceUrl: url,
-            });
-          }
-
-          return { discovered, compiledPath: fixDriveLetterAndSlashes(metadata.compiledPath) };
-        },
-        onProcessedMap: ({ discovered }) => {
-          for (const discovery of discovered) {
-            let set = sourcePathToCompiled.get(discovery.resolvedPath);
-            if (!set) {
-              set = new Set();
-              sourcePathToCompiled.set(discovery.resolvedPath, set);
-            }
-
-            set.add(discovery);
-          }
-        },
-        lastState: cachedState,
-        ...opts,
-      });
-
-      // don't await, we can return early
-      if (state) {
-        this.state
-          .store(state)
-          .catch(e =>
-            this.logger.warn(LogTag.RuntimeException, 'Error saving sourcemap cache', {
-              error: e,
-            })
-          );
-      }
-    } catch (error) {
-      this.logger.warn(LogTag.RuntimeException, 'Error reading sourcemaps from disk', { error });
-    }
-
-    return sourcePathToCompiled;
+  /** @inheritdoc */
+  public get mappingGlobs() {
+    return [...this.outFiles.explode()];
   }
-}
-
-@injectable()
-export class GlobalBreakpointSearch extends BreakpointSearch {
-  private sourcePathToCompiled?: Promise<MetadataMap>;
 
   /**
-   * @inheritdoc
+   * Key identifying everything that affects the mapping, used to share it.
+   * Undefined if the mapping can't be shared, because the resolver can't say
+   * which other resolvers would resolve paths the same way.
    */
-  public override async getMetadataForPaths(sourcePaths: readonly string[]) {
-    if (!this.sourcePathToCompiled) {
-      this.sourcePathToCompiled = this.createInitialMapping();
+  protected get mappingKey() {
+    if (this._mappingKey === null) {
+      const fingerprint = this.sourcePathResolver
+        ? this.sourcePathResolver.resolutionFingerprint
+        : '';
+      this._mappingKey = fingerprint === undefined
+        ? undefined
+        : JSON.stringify([this.state.location, this.mappingGlobs, fingerprint]);
     }
 
-    const sourcePathToCompiled = await this.sourcePathToCompiled;
-    return sourcePaths.map(p => sourcePathToCompiled.get(p));
+    return this._mappingKey;
   }
 
-  private async createInitialMapping(): Promise<MetadataMap> {
-    return logPerf(
-      this.logger,
-      `BreakpointsPredictor.createInitialMapping`,
-      () => this.createMapping(),
-    );
+  private _mappingKey: string | undefined | null = null;
+
+  /** @inheritdoc */
+  public createIndex(): Promise<SourceMappingIndex> {
+    return logPerf(this.logger, 'BreakpointsPredictor.createInitialMapping', async () => {
+      const index = new SourceMappingIndex();
+      if (this.outFiles.empty) {
+        return index;
+      }
+
+      try {
+        await this.repo.streamChildrenWithSourcemaps<ICompiledFileInfo, void>({
+          files: this.outFiles,
+          processMap: discovered => this.readSourceMap(discovered),
+          onProcessedMap: (info, file) => index.set(file.compiledPath, file.cacheKey, info),
+          cache: this.cache,
+        });
+      } catch (error) {
+        this.logger.warn(LogTag.RuntimeException, 'Error reading sourcemaps from disk', { error });
+      }
+
+      return index;
+    });
+  }
+
+  /** @inheritdoc */
+  public async readCompiledFile(path: string, mtime: number) {
+    const mapName = `${basename(path)}.map`;
+    const siblings = await fs.access(`${path}.map`).then(() => [mapName], () => []);
+    const discovered = await discoverSourceMap(path, { siblings, mtime });
+    return discovered && this.readSourceMap(discovered);
+  }
+
+  private async readSourceMap(discovered: DiscoveredSourceMap): Promise<ICompiledFileInfo> {
+    const map = await this.loadSources(discovered);
+    const sources: IDiscoveredSource[] = [];
+    for (const url of map?.sources ?? []) {
+      if (url === null) {
+        continue;
+      }
+
+      const resolvedPath = this.sourcePathResolver
+        ? await this.sourcePathResolver.urlToAbsolutePath({ url, map })
+        : urlUtils.fileUrlToAbsolutePath(url);
+
+      if (resolvedPath) {
+        sources.push({ url, resolvedPath });
+      }
+    }
+
+    return {
+      sourceMapUrl: discovered.inline ? undefined : discovered.sourceMapUrl,
+      sources,
+    };
+  }
+
+  /**
+   * Cache for the search. Resolved paths depend on the source path resolver,
+   * so its configuration is part of the cache key.
+   */
+  private get cache(): ISearchStateCache<ICompiledFileInfo | undefined> {
+    const prefix = this.sourcePathResolver?.resolutionFingerprint ?? '';
+    return {
+      load: key => this.state.load(prefix + key),
+      store: (key, state) => this.state.store(prefix + key, state),
+    };
+  }
+
+  private async loadSources(
+    discovered: DiscoveredSourceMap,
+  ): Promise<ISourceMapSources | undefined> {
+    const { compiledPath, cacheKey } = discovered;
+    if (!discovered.inline) {
+      return this.sourceMapFactory.loadSources({
+        compiledPath,
+        cacheKey,
+        sourceMapUrl: discovered.sourceMapUrl,
+      });
+    }
+
+    const metadata = { compiledPath, cacheKey, sourceMapUrl: inlineSourceMapUrl };
+    if (discovered.skimmed) {
+      return { metadata, ...discovered.skimmed };
+    }
+
+    // an inline map we couldn't skim, do a full parse
+    const sourceMapUrl = await discovered.readUrl();
+    if (!sourceMapUrl) {
+      return undefined;
+    }
+    const { sources, sourceRoot } = await this.sourceMapFactory.loadSources({
+      ...metadata,
+      sourceMapUrl,
+    });
+    return { metadata, sources, sourceRoot };
   }
 }
 
 /**
- * Breakpoint search that only
+ * Searches all outFiles, and answers queries from the resulting index. The
+ * index is shared with other sessions, and kept up to date as files change
+ * where possible.
  */
 @injectable()
-export class TargetedBreakpointSearch extends BreakpointSearch {
-  private readonly sourcePathToCompiled = new Map<string, Promise<MetadataMap>>();
+export class GlobalBreakpointSearch extends BreakpointSearch {
+  /** Index for this search to use, if it can't get a live one. */
+  private pinned?: Promise<SourceMappingIndex>;
 
   /**
    * @inheritdoc
    */
-  public override async getMetadataForPaths(sourcePaths: readonly string[]) {
-    const existing = sourcePaths.map(sp => this.sourcePathToCompiled.get(sp));
-    const toFind = sourcePaths.map((_, i) => i).filter(i => !existing[i]);
+  public override async getMetadataForPaths(
+    sourcePaths: readonly string[],
+    awaitRecentChanges = false,
+  ) {
+    const index = await (this.pinned ?? this.getIndex({ sourcePaths, awaitRecentChanges }));
+    // copy, since live indexes are updated as files change
+    return sourcePaths.map(p => {
+      const found = index.get(p);
+      return found && new Set(found);
+    });
+  }
 
-    // if some paths have not been found yet, do one operation to find all of them
-    if (toFind.length) {
-      const spSet = new Set(toFind.map(i => fixDriveLetterAndSlashes(sourcePaths[i])));
-      const entry = this.createMapping({
-        filter: (_, meta) => !meta || meta.discovered.some(d => spSet.has(d.resolvedPath)),
-      });
-      for (const i of toFind) {
-        this.sourcePathToCompiled.set(sourcePaths[i], entry);
-        existing[i] = entry;
-      }
+  private async getIndex(request: IIndexRequest) {
+    const key = this.mappingKey;
+    if (key === undefined) {
+      this.pinned = this.createIndex();
+      return this.pinned;
     }
 
-    const r = await Promise.all(
-      existing.map(async (entry, i) => {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        const map: MetadataMap = await entry!;
-        return map.get(sourcePaths[i]);
-      }),
-    );
+    const { index, live } = await this.indexes.get(key, this, request);
+    if (!live) {
+      this.pinned ??= Promise.resolve(index);
+    }
 
-    return r;
+    return index;
   }
 }
 
@@ -267,14 +263,8 @@ export interface IBreakpointsPredictor {
 @injectable()
 export class BreakpointsPredictor implements IBreakpointsPredictor {
   private readonly predictedLocations = new Map<string, IWorkspaceLocation[]>();
+  private readonly pendingPredictions = new Map<string, Promise<void>>();
   private readonly longParseEmitter = new EventEmitter<void>();
-
-  /**
-   * If set, when asked for breakpoints for a path, the breakpoint predictor
-   * will not re-scan all files, but only look at new files or files where
-   * it's known a given source correlated to.
-   */
-  public targetedMode = false;
 
   /**
    * Event that fires if it takes a long time to predict sourcemaps.
@@ -296,7 +286,7 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       return;
     }
 
-    const topLevel = await this.getMetadataForPaths([params.source.path]).then(m => m[0]);
+    const topLevel = await this.getMetadataForPaths([params.source.path], true).then(m => m[0]);
     if (!topLevel) {
       return;
     }
@@ -306,11 +296,8 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       col: number,
       metadata: DiscoveredMetadata,
     ): Promise<IWorkspaceLocation[]> => {
-      const sourceMapUrl = typeof metadata.sourceMapUrl === 'string'
-        ? metadata.sourceMapUrl
-        : metadata.sourceMapUrl.hasOwnProperty(InlineSourceMapUrl)
-        ? metadata.sourceMapUrl[InlineSourceMapUrl]
-        : await fs.readFile(metadata.compiledPath, 'utf8').then(parseSourceMappingUrl);
+      const sourceMapUrl = metadata.sourceMapUrl
+        ?? await readSourceMappingUrl(metadata.compiledPath);
 
       if (!sourceMapUrl) {
         return [];
@@ -353,19 +340,24 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       ];
     };
 
-    for (const b of params.breakpoints ?? []) {
+    await Promise.all(params.breakpoints.map(b => {
       const key = `${params.source.path}:${b.line}:${b.column || 1}`;
-      if (this.predictedLocations.has(key)) {
-        return;
+      let pending = this.pendingPredictions.get(key);
+      if (!pending) {
+        const locations: IWorkspaceLocation[] = [];
+        this.predictedLocations.set(key, locations);
+        pending = Promise.all(
+          [...topLevel].map(metadata => addSourceMapLocations(b.line, b.column || 0, metadata)),
+        ).then(found => {
+          locations.push(...found.flat());
+        });
+        this.pendingPredictions.set(key, pending);
       }
 
-      const locations: IWorkspaceLocation[] = [];
-      this.predictedLocations.set(key, locations);
-
-      for (const metadata of topLevel) {
-        locations.push(...(await addSourceMapLocations(b.line, b.column || 0, metadata)));
-      }
-    }
+      // Wait for predictions started by earlier callers too, so that callers
+      // don't set breakpoints before their locations are known.
+      return pending;
+    }));
   }
 
   /**
@@ -375,7 +367,7 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
     return this.getMetadataForPaths([sourcePath]).then(m => m[0]);
   }
 
-  private async getMetadataForPaths(sourcePaths: readonly string[]) {
+  private async getMetadataForPaths(sourcePaths: readonly string[], awaitRecentChanges = false) {
     const warnLongRuntime = setTimeout(() => {
       this.longParseEmitter.fire();
       this.logger.warn(LogTag.RuntimeSourceMap, 'Long breakpoint predictor runtime', {
@@ -384,7 +376,7 @@ export class BreakpointsPredictor implements IBreakpointsPredictor {
       });
     }, longPredictionWarning);
 
-    const result = await this.bpSearch.getMetadataForPaths(sourcePaths);
+    const result = await this.bpSearch.getMetadataForPaths(sourcePaths, awaitRecentChanges);
 
     clearTimeout(warnLongRuntime);
 

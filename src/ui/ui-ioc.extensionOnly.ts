@@ -5,6 +5,7 @@
 import { Container } from 'inversify';
 import { IDwarfModuleProvider } from '../adapter/dwarf/dwarfModuleProvider';
 import { IRequestOptionsProvider } from '../adapter/resourceProvider/requestOptionsProvider';
+import { IFileWatcherFactory } from '../common/fileWatcher';
 import { ITerminalLinkProvider } from '../common/terminalLinkProvider';
 import {
   IDebugTerminalOptionsProviders,
@@ -49,6 +50,7 @@ import { SettingRequestOptionsProvider } from './settingRequestOptionsProvider';
 import { SourceSteppingUI } from './sourceSteppingUI';
 import { StartDebugingAndStopOnEntry } from './startDebuggingAndStopOnEntry';
 import { TerminalLinkHandler } from './terminalLinkHandler';
+import { VSCodeFileWatcherFactory } from './vscodeFileWatcher';
 
 export const registerUiComponents = (container: Container) => {
   container.bind(VSCodeApi).toConstantValue(require('vscode'));
@@ -108,6 +110,7 @@ export const registerUiComponents = (container: Container) => {
     .toConstantValue(new Set());
 
   container.bind(ExtensionApiFactory).toSelf().inSingletonScope();
+  container.bind(IFileWatcherFactory).to(VSCodeFileWatcherFactory).inSingletonScope();
 };
 
 export const registerTopLevelSessionComponents = (container: Container) => {

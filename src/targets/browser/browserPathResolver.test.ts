@@ -24,6 +24,7 @@ import { BrowserSourcePathResolver, IOptions } from '../../targets/browser/brows
 import { testFixturesDir } from '../../test/test';
 
 export const testVueMapper: IVueFileMapper = {
+  configFingerprint: 'test',
   lookup: async url => path.join(testFixturesDir, 'web', 'looked up', url),
   getVueHandling: url =>
     url.includes('lookup.vue')
@@ -111,7 +112,7 @@ describe('BrowserPathResolver', () => {
         new FileGlobList({ rootPath: testFixturesDir, patterns: ['**/*.vue'] }),
         {
           streamChildrenWithSourcemaps() {
-            return Promise.resolve({ values: [], state: undefined });
+            return Promise.resolve([]);
           },
           streamAllChildren(_files, onChild) {
             return Promise.all([

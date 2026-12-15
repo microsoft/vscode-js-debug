@@ -31,6 +31,16 @@ describe('console format', () => {
     p.assertLog();
   });
 
+  itIntegrates('json format', async ({ r }) => {
+    const p = await r.launchAndLoad('blank');
+    await p.logger.evaluateAndLog([
+      `console.log('%s: %s %j', 'id', 'Request headers', { host: 'localhost', ports: [80] })`,
+      `console.log('%j %j %j %j', 'str', 42, undefined, null)`,
+      `const circular = {}; circular.self = circular; console.log('%j', circular)`,
+    ]);
+    p.assertLog();
+  });
+
   itIntegrates('string format', async ({ r }) => {
     const handle = await r.launchUrl('stringFormats.html');
     handle.load();
@@ -482,6 +492,14 @@ describe('console format', () => {
   itIntegrates('error traces in source maps', async ({ r }) => {
     const handle = await r.launchUrlAndLoad('browserify/browserify.html');
     await handle.logger.evaluateAndLog(['try { throwError() } catch (e) { console.error(e) }']);
+    handle.assertLog();
+  });
+
+  itIntegrates('string error traces in source maps', async ({ r }) => {
+    const handle = await r.launchUrlAndLoad('browserify/browserify.html');
+    await handle.logger.evaluateAndLog([
+      'try { throwError() } catch (e) { console.error(e.stack) }',
+    ]);
     handle.assertLog();
   });
 

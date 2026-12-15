@@ -2,6 +2,8 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 
+import { BinaryReader, BinaryWriter } from '../binaryEncoding';
+
 const touched = Symbol('touched');
 
 /**
@@ -53,24 +55,63 @@ export namespace CacheTree {
 
   /**
    * Removes items in the tree that were not touched since being created.
+   * Returns whether any items were removed.
    */
-  export function prune<T>(node: CacheTree<T>): CacheTree<T> | undefined {
-    if (!node[touched]) {
-      return undefined;
-    }
-
-    for (const [name, child] of Object.entries(node.children)) {
+  export function prune<T>(node: CacheTree<T>): boolean {
+    let removed = false;
+    for (const name in node.children) {
+      const child = node.children[name];
       switch (child[touched]) {
         case 1:
-          prune(child);
+          removed = prune(child) || removed;
           break;
         case 2:
           break;
         default:
           delete node.children[name];
+          removed = true;
       }
     }
 
+    return removed;
+  }
+
+  /**
+   * Serializes the tree to the writer, using `writeData` to write node data.
+   */
+  export function write<T>(
+    w: BinaryWriter,
+    node: CacheTree<T>,
+    writeData: (w: BinaryWriter, data: T | undefined) => void,
+  ) {
+    writeData(w, node.data);
+    let count = 0;
+    for (const _ in node.children) {
+      count++;
+    }
+    w.uint(count);
+    for (const name in node.children) {
+      w.string(name);
+      write(w, node.children[name], writeData);
+    }
+  }
+
+  /**
+   * Reads a tree written with {@link write}.
+   */
+  export function read<T>(
+    r: BinaryReader,
+    readData: (r: BinaryReader) => T | undefined,
+  ): CacheTree<T> {
+    const node: CacheTree<T> = { children: {} };
+    const data = readData(r);
+    if (data !== undefined) {
+      node.data = data;
+    }
+    for (let i = r.uint(); i > 0; i--) {
+      const name = r.string();
+      node.children[name] = read(r, readData);
+    }
     return node;
   }
 

@@ -1761,7 +1761,7 @@ const menus: Menus = {
     {
       command: Commands.PrettyPrint,
       group: 'navigation',
-      when: ContextKey.CanPrettyPrint,
+      when: `resource in ${ContextKey.CanPrettyPrint}`,
     },
   ],
 };

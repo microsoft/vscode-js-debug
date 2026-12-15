@@ -2041,8 +2041,12 @@ export class Thread implements IVariableStoreLocationProvider {
   /**
    * Based on whether `pause` is true, sets or unsets an instrumentation
    * breakpoint in the runtime that is hit before sources with scripts.
-   * Returns true if the breakpoint was able to be set, which is usually
-   * (always?) `false` in Node runtimes.
+   * Returns true if the breakpoint was able to be set.
+   *
+   * Note that setting it doesn't mean it'll be hit for every script. Recent
+   * Node.js versions accept the breakpoint but only pause for ES modules,
+   * `vm` scripts and `eval`, not CommonJS modules. Electron's Node.js does
+   * pause for CommonJS modules, but also on every `vm.compileFunction` call.
    */
   public async setScriptSourceMapHandler(
     pause: boolean,

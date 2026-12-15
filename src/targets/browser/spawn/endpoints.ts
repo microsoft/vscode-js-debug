@@ -8,10 +8,21 @@ import { join } from 'path';
 import { CancellationToken } from 'vscode';
 import { Response } from '../../../adapter/resourceProvider';
 import { BasicResourceProvider } from '../../../adapter/resourceProvider/basicResourceProvider';
+import { IRequestOptionsProvider } from '../../../adapter/resourceProvider/requestOptionsProvider';
 import { CancellationTokenSource } from '../../../common/cancellation';
 import { ILogger, LogTag } from '../../../common/logging';
 import { delay, some } from '../../../common/promiseUtil';
 import { isLoopback } from '../../../common/urlUtils';
+
+/**
+ * Callers poll for endpoints themselves, so disable got's own retries, which
+ * back off for seconds on connection errors while the debuggee starts up.
+ */
+const noRetries: IRequestOptionsProvider = {
+  provideOptions: options => {
+    options.retry = { limit: 0 };
+  },
+};
 
 /**
  * Returns the debugger websocket URL a process listening at the given address.
@@ -25,7 +36,7 @@ export async function getWSEndpoint(
   isNode: boolean,
   remoteHostHeader?: string,
 ): Promise<string> {
-  const provider = new BasicResourceProvider(fs);
+  const provider = new BasicResourceProvider(fs, noRetries);
   const [jsonVersion, jsonList] = await Promise.all([
     fetchJsonWithLocalhostFallback<{ webSocketDebuggerUrl?: string }>(
       provider,
