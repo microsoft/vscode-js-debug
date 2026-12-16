@@ -110,7 +110,7 @@
     "@typescript-eslint/parser": "^8.56.1",
     "@vscode/dwarf-debugging": "^0.0.2",
     "@vscode/test-electron": "^2.4.1",
-    "@vscode/vsce": "^3.7.1",
+    "@vscode/vsce": "^4.1.1",
     "chai": "^4.3.6",
     "chai-as-promised": "^7.1.1",
     "chai-subset": "^1.6.0",
