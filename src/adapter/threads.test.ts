@@ -9,6 +9,7 @@ import Connection from '../cdp/connection';
 import { NullTransport } from '../cdp/nullTransport';
 import { CdpProtocol } from '../cdp/protocol';
 import { DebugType } from '../common/contributionUtils';
+import { ILogger, LogTag } from '../common/logging';
 import { Logger } from '../common/logging/logger';
 import { upcastPartial } from '../common/objUtils';
 import { getDeferred } from '../common/promiseUtil';
@@ -274,6 +275,7 @@ describe('Thread interrupted steps', () => {
       upcastPartial({}),
       upcastPartial({}),
     );
+    const logger = upcastPartial<ILogger>({ info: stub(), verbose: stub() });
     const thread = new Thread(
       container,
       connection.rootSession(),
@@ -284,7 +286,7 @@ describe('Thread interrupted steps', () => {
         supportsCustomBreakpoints: () => false,
       }),
       upcastPartial({}),
-      Logger.null,
+      logger,
       upcastPartial<IEvaluator>({ setReturnedValue: stub() }),
       upcastPartial({}),
       config,
@@ -326,7 +328,7 @@ describe('Thread interrupted steps', () => {
         thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
       )._onPaused({ reason: 'other', hitBreakpoints, callFrames });
 
-    return { thread, stopped, pause, takeSent, close: () => connection.close() };
+    return { thread, stopped, pause, takeSent, logger, close: () => connection.close() };
   }
 
   /** Pauses in `main`, called by `entry`, and starts a step over. */
@@ -375,10 +377,16 @@ describe('Thread interrupted steps', () => {
   });
 
   it('does not recover in a function with too many break locations', async () => {
-    const { pause, takeSent, close } = await stepOverInMain(maxRecoveryBreakpoints + 1);
+    const { pause, takeSent, logger, close } = await stepOverInMain(maxRecoveryBreakpoints + 1);
 
     await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)]);
     expect(takeSent()).to.deep.equal(['Debugger.getPossibleBreakpoints', 'Debugger.resume']);
+    expect(
+      (logger.info as ReturnType<typeof stub>).calledWithMatch(
+        LogTag.Runtime,
+        'Skipping step recovery: too many break locations in frame',
+      ),
+    ).to.be.true;
 
     close();
   });
