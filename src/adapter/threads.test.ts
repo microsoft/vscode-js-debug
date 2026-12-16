@@ -13,6 +13,7 @@ import { ILogger, LogTag } from '../common/logging';
 import { Logger } from '../common/logging/logger';
 import { upcastPartial } from '../common/objUtils';
 import { getDeferred } from '../common/promiseUtil';
+import { IRenameProvider, RenameMapping } from '../common/sourceMaps/renameProvider';
 import { ISourcePathResolver } from '../common/sourcePathResolver';
 import {
   AnyLaunchConfiguration,
@@ -285,7 +286,10 @@ describe('Thread interrupted steps', () => {
         scriptUrlToUrl: url => url,
         supportsCustomBreakpoints: () => false,
       }),
-      upcastPartial({}),
+      upcastPartial<IRenameProvider>({
+        provideOnStackframe: async () =>
+          upcastPartial<RenameMapping>({ getOriginalName: () => undefined }),
+      }),
       logger,
       upcastPartial<IEvaluator>({ setReturnedValue: stub() }),
       upcastPartial({}),
@@ -415,13 +419,21 @@ describe('Thread interrupted steps', () => {
     const thread = new Thread(
       container,
       connection.rootSession(),
-      upcastPartial<Dap.Api>({ loadedSource: stub(), thread: stub(), stopped: stub() }),
+      upcastPartial<Dap.Api>({
+        loadedSource: stub(),
+        thread: stub(),
+        stopped: stub(),
+        continued: stub(),
+      }),
       upcastPartial<ITarget>({
         initialize: stub(),
         scriptUrlToUrl: url => url,
         supportsCustomBreakpoints: () => false,
       }),
-      upcastPartial({}),
+      upcastPartial<IRenameProvider>({
+        provideOnStackframe: async () =>
+          upcastPartial<RenameMapping>({ getOriginalName: () => undefined }),
+      }),
       Logger.null,
       upcastPartial<IEvaluator>({
         evaluate,
@@ -448,12 +460,14 @@ describe('Thread interrupted steps', () => {
     transport.onDidSendEmitter.event(msg => {
       const request = msg as CdpProtocol.ICommand;
       sent.push(request);
-      queueMicrotask(() => transport.injectMessage({ id: request.id!, result: {} }));
+      const result =
+        request.method === 'Runtime.getProperties' || request.method === 'Runtime.callFunctionOn'
+          ? { result: [] }
+          : {};
+      queueMicrotask(() => transport.injectMessage({ id: request.id!, result }));
     });
 
-    await (
-      thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
-    )._onPaused({
+    const pausedEvent: Cdp.Debugger.PausedEvent = {
       reason: 'other',
       hitBreakpoints: [],
       callFrames: [{
@@ -462,13 +476,19 @@ describe('Thread interrupted steps', () => {
         functionLocation: { scriptId: 's1', lineNumber: 0, columnNumber: 0 },
         location: { scriptId: 's1', lineNumber: 2, columnNumber: 0 },
         url: 'file:///fn.js',
-        scopeChain: [],
+        scopeChain: [{ type: 'local', object: { type: 'object', objectId: 'scope-0' } }],
         this: { type: 'undefined' },
         returnValue: { type: 'number', value: 1, description: '1' },
       }],
-    });
+    };
+    await (
+      thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
+    )._onPaused(pausedEvent);
 
-    const result = await thread.setReturnValue('{ a: 99 }');
+    const initialStack = (await thread.stackTrace({ threadId: thread.id })) as Dap.StackTraceResult;
+    await thread.scopes({ frameId: initialStack.stackFrames[0].id });
+
+    const result = await thread.setReturnValue(' { a: 99 }  ');
     expect(result.value).to.equal('99');
     expect(evaluate.firstCall.args[0]).to.deep.equal({
       expression: '({ a: 99 })',
@@ -478,6 +498,23 @@ describe('Thread interrupted steps', () => {
     expect(setReturnCmd?.params).to.deep.equal({ newValue: { value: 99 } });
     expect(setReturnedValue.calledWithExactly({ type: 'number', value: 99, description: '99' })).to
       .be.true;
+    expect(pausedEvent.callFrames[0].returnValue).to.deep.equal({
+      type: 'number',
+      value: 99,
+      description: '99',
+    });
+
+    await thread.refreshStackTrace();
+    const refreshedStack = (await thread.stackTrace({
+      threadId: thread.id,
+    })) as Dap.StackTraceResult;
+    const refreshedScopes = (await thread.scopes({
+      frameId: refreshedStack.stackFrames[0].id,
+    })) as Dap.ScopesResult;
+    const vars = await thread.pausedVariables()!.getVariables({
+      variablesReference: refreshedScopes.scopes[0].variablesReference,
+    });
+    expect(vars.find(v => v.name === 'Return value')?.value).to.equal('99');
 
     connection.close();
   });
