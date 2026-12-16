@@ -3,6 +3,7 @@
  *--------------------------------------------------------*/
 
 import Cdp from '../cdp/api';
+import { ILogger, LogTag } from '../common/logging';
 
 /**
  * The most breakpoints used to recover one step. V8 takes noticeably long to
@@ -27,6 +28,11 @@ const functionKey = (frame: Cdp.Debugger.CallFrame) =>
  * single breakpoint on a guessed "next" location would not do, since execution
  * can continue anywhere in that function: on the same line, at a `return`, or
  * in a `catch` block.
+ *
+ * Note: if the target function throws out and nothing pauses afterwards, these
+ * breakpoints remain set until the next pause; a subsequent call to the same
+ * function at the same or a smaller stack depth passes {@link canFinishAt} and
+ * stops with reason `step`.
  */
 export class StepRecovery {
   /**
@@ -38,6 +44,7 @@ export class StepRecovery {
     cdp: Cdp.Api,
     callFrames: ReadonlyArray<Cdp.Debugger.CallFrame>,
     targetFrames: ReadonlyArray<Cdp.Debugger.CallFrame>,
+    logger?: ILogger,
   ): Promise<StepRecovery | undefined> {
     // We may have paused somewhere unrelated to the step, such as in another
     // async continuation. Only recover if the step's frames are still there.
@@ -46,6 +53,7 @@ export class StepRecovery {
       offset < 0
       || targetFrames.some((f, i) => functionKey(f) !== functionKey(callFrames[offset + i]))
     ) {
+      logger?.info(LogTag.Runtime, 'Skipping step recovery: stack does not match target frames');
       return undefined;
     }
 
@@ -53,10 +61,13 @@ export class StepRecovery {
     // `require` hooks, and each hit costs a pause.
     const frame = callFrames[offset];
     if (!frame?.functionLocation || frame.url.startsWith('node:')) {
+      logger?.info(LogTag.Runtime, 'Skipping step recovery: unsupported target frame', {
+        url: frame?.url,
+      });
       return undefined;
     }
 
-    const locations = await breakLocations(cdp, frame);
+    const locations = await breakLocations(cdp, frame, logger);
     if (!locations) {
       return undefined;
     }
@@ -107,7 +118,11 @@ export class StepRecovery {
  * of them: breakpoints on only some could be missed by the step, and then stop
  * a much later call of the function.
  */
-async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame) {
+async function breakLocations(
+  cdp: Cdp.Api,
+  frame: Cdp.Debugger.CallFrame,
+  logger?: ILogger,
+) {
   // `restrictToFunction` picks the innermost function containing `start`. We
   // can't pass the function's own location: a nested function can start at the
   // same position, for example at the very beginning of a module.
@@ -119,6 +134,11 @@ async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame) {
 
   const own = await fromStart(frame.location);
   if (own.length > maxRecoveryBreakpoints) {
+    logger?.info(LogTag.Runtime, 'Skipping step recovery: too many break locations in frame', {
+      count: own.length,
+      max: maxRecoveryBreakpoints,
+      url: frame.url,
+    });
     return undefined;
   }
 
@@ -129,6 +149,11 @@ async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame) {
     end: frame.location,
   });
   if (!before || before.locations.length >= maxPossibleBreakpoints) {
+    logger?.info(LogTag.Runtime, 'Skipping step recovery: too many preceding break locations', {
+      count: before?.locations.length,
+      max: maxPossibleBreakpoints,
+      url: frame.url,
+    });
     return undefined;
   }
 
@@ -142,6 +167,11 @@ async function breakLocations(cdp: Cdp.Api, frame: Cdp.Debugger.CallFrame) {
         ...unknown.filter(l => l.type !== 'debuggerStatement' && groupKeys.has(locationKey(l))),
       );
       if (own.length > maxRecoveryBreakpoints) {
+        logger?.info(LogTag.Runtime, 'Skipping step recovery: too many break locations in frame', {
+          count: own.length,
+          max: maxRecoveryBreakpoints,
+          url: frame.url,
+        });
         return undefined;
       }
     }
