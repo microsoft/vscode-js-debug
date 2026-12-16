@@ -1213,6 +1213,11 @@ export function removeOptionalWorkspaceFolderUsages<T extends AnyLaunchConfigura
     cast.webRoot = '/';
   }
 
+  // e.g. a user-level `debug.javascript.terminalOptions` used in an empty window, microsoft/vscode#195478
+  if ('envFile' in cast && cast.envFile?.includes(token)) {
+    cast.envFile = null;
+  }
+
   return cast as T;
 }
 
