@@ -1219,6 +1219,7 @@ export class Thread implements IVariableStoreLocationProvider {
               this._cdp,
               event.callFrames,
               targetFrames,
+              this.logger,
             );
           }
 
