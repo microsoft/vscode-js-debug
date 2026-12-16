@@ -716,6 +716,11 @@ export class Thread implements IVariableStoreLocationProvider {
       if (!stackFrame) {
         throw new ProtocolError(this._stackFrameNotFoundError());
       }
+    } else {
+      const topFrame = this._pausedDetails?.stackTrace.frames[0];
+      if (topFrame && isStackFrameElement(topFrame)) {
+        stackFrame = topFrame;
+      }
     }
 
     const callFrameId = stackFrame
@@ -730,7 +735,7 @@ export class Thread implements IVariableStoreLocationProvider {
 
     const response = await this.evaluator.evaluate(
       {
-        expression: wrapObjectLiteral(valueExpression),
+        expression: wrapObjectLiteral(valueExpression.trim()),
         callFrameId,
       },
       { isInternalScript: false, stackFrame: stackFrame?.root },
@@ -757,6 +762,10 @@ export class Thread implements IVariableStoreLocationProvider {
     if (stackFrame?.root instanceof StackFrame) {
       stackFrame.root.updateReturnValue(response.result);
     } else {
+      const topCdpFrame = this._pausedDetails?.event.callFrames[0];
+      if (topCdpFrame) {
+        topCdpFrame.returnValue = response.result;
+      }
       this.evaluator.setReturnedValue(response.result);
     }
 

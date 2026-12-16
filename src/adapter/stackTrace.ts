@@ -462,6 +462,9 @@ export class StackFrame implements IStackFrameElement {
   }
 
   public updateReturnValue(value: Cdp.Runtime.RemoteObject): void {
+    if (!this.isAsync) {
+      (this.callFrame as Cdp.Debugger.CallFrame).returnValue = value;
+    }
     if (this._scope) {
       this._scope.returnValue = value;
       const scopeVar = this._scope.variables[0];
