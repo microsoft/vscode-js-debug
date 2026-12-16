@@ -437,6 +437,26 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
   ) {
     cdp.NodeWorker.on('attachedToWorker', evt => {
       const transport = new WorkerTransport(evt.sessionId, cdp);
+      const connection = new Connection(transport, parent.logger, telemetryReporter);
+      if (!parent.launchConfig.autoAttachChildProcesses) {
+        const workerCdp = connection.rootSession();
+        void (async () => {
+          try {
+            await workerCdp.Runtime.runIfWaitingForDebugger({});
+          } finally {
+            await cdp.NodeWorker.detach({ sessionId: evt.sessionId });
+          }
+        })().catch(error => {
+          connection.close();
+          parent.logger.error(
+            LogTag.RuntimeTarget,
+            'Failed to release worker while child process auto attach is disabled',
+            error,
+          );
+        });
+        return;
+      }
+
       const target = new NodeWorkerTarget(
         parent.launchConfig,
         {
@@ -450,7 +470,7 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
         },
         parent,
         parent.targetOrigin(),
-        new Connection(transport, parent.logger, telemetryReporter).rootSession(),
+        connection.rootSession(),
         parent.logger,
       );
 
