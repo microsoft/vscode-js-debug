@@ -172,3 +172,41 @@ export class BootloaderEnvironment {
     }
   }
 }
+
+const bootloaderRequireRe =
+  /(?:^|\s)(?:--require(?:\s+|=)|-r\s+)(?:"[^"]*[/\\]bootloader\.js"|'[^']*[/\\]bootloader\.js'|[^\s]*[/\\]bootloader\.js)(?=\s|$)/g;
+
+/**
+ * Removes any js-debug bootloader `--require` flags from a `NODE_OPTIONS` string.
+ */
+export function stripBootloaderFromNodeOptions(nodeOptions: string): string {
+  return nodeOptions
+    .replace(bootloaderRequireRe, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * Computes how an auto-attach terminal should update `NODE_OPTIONS`.
+ * When `existingNodeOptions` already contains an inherited bootloader `--require`,
+ * returns `replace: true` with the stale entries stripped so they don't accumulate.
+ */
+export function mergeAutoAttachNodeOptions(
+  bootloaderOption: string,
+  existingNodeOptions?: string,
+): { replace: boolean; value: string } {
+  if (!existingNodeOptions) {
+    return { replace: false, value: bootloaderOption };
+  }
+
+  const normalized = existingNodeOptions.replace(/\s{2,}/g, ' ').trim();
+  const stripped = stripBootloaderFromNodeOptions(existingNodeOptions);
+  if (stripped === normalized) {
+    return { replace: false, value: bootloaderOption };
+  }
+
+  return {
+    replace: true,
+    value: stripped ? `${bootloaderOption}${stripped}` : bootloaderOption,
+  };
+}

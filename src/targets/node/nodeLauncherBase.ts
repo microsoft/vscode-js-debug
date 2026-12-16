@@ -39,6 +39,7 @@ import { ISourcePathResolverFactory } from '../sourcePathResolverFactory';
 import {
   IBootloaderEnvironment,
   IBootloaderInfo,
+  stripBootloaderFromNodeOptions,
   variableDelimiter,
 } from './bootloader/environment';
 import { bootloaderDefaultPath } from './bundlePaths';
@@ -297,6 +298,7 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
     { params, serverAddress }: IRunData<T>,
     binary: NodeBinary,
     additionalOptions?: Partial<IBootloaderInfo>,
+    includeGlobalNodeOptions = true,
   ) {
     const baseEnv = this.getConfiguredEnvironment(params);
     const bootloader = await this.bootloaderFile(params.cwd, binary);
@@ -339,9 +341,14 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
       env.NODE_OPTIONS += ` ${baseEnvOpts} `;
     }
 
-    const globalOpts = EnvironmentVars.processEnv().lookup('NODE_OPTIONS');
-    if (globalOpts) {
-      env.NODE_OPTIONS += ` ${globalOpts}`;
+    if (includeGlobalNodeOptions) {
+      const globalOpts = EnvironmentVars.processEnv().lookup('NODE_OPTIONS');
+      if (globalOpts) {
+        const cleaned = stripBootloaderFromNodeOptions(globalOpts);
+        if (cleaned) {
+          env.NODE_OPTIONS += ` ${cleaned}`;
+        }
+      }
     }
 
     return baseEnv.merge({ ...env });

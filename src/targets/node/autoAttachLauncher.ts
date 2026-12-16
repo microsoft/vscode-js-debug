@@ -13,6 +13,7 @@ import {
   DebugType,
   readConfig,
 } from '../../common/contributionUtils';
+import { EnvironmentVars } from '../../common/environmentVars';
 import { copyFile } from '../../common/fsUtils';
 import { ILogger } from '../../common/logging';
 import { forceForwardSlashes } from '../../common/pathUtils';
@@ -26,6 +27,7 @@ import {
   BootloaderEnvironment,
   IAutoAttachInfo,
   IBootloaderEnvironment,
+  mergeAutoAttachNodeOptions,
 } from './bootloader/environment';
 import { bootloaderDefaultPath, watchdogPath } from './bundlePaths';
 import { Capability, INodeBinaryProvider, NodeBinary } from './nodeBinaryProvider';
@@ -132,12 +134,17 @@ export class AutoAttachLauncher extends NodeLauncherBase<ITerminalLaunchConfigur
     }
 
     const autoAttachMode = readConfig(vscode.workspace, Configuration.AutoAttachMode);
-    const debugVars = await this.resolveEnvironment(runData, binary, {
-      deferredMode: true,
-      inspectorIpc: this.deferredSocketName ?? runData.serverAddress + '.deferred',
-      autoAttachMode,
-      aaPatterns: autoAttachMode === AutoAttachMode.Smart ? this.readSmartPatterns() : undefined,
-    });
+    const debugVars = await this.resolveEnvironment(
+      runData,
+      binary,
+      {
+        deferredMode: true,
+        inspectorIpc: this.deferredSocketName ?? runData.serverAddress + '.deferred',
+        autoAttachMode,
+        aaPatterns: autoAttachMode === AutoAttachMode.Smart ? this.readSmartPatterns() : undefined,
+      },
+      false,
+    );
 
     const bootloaderEnv = debugVars.defined() as unknown as IBootloaderEnvironment;
 
@@ -152,7 +159,15 @@ export class AutoAttachLauncher extends NodeLauncherBase<ITerminalLaunchConfigur
         ],
       }),
     );
-    variables.prepend('NODE_OPTIONS', bootloaderEnv.NODE_OPTIONS);
+    const nodeOptions = mergeAutoAttachNodeOptions(
+      bootloaderEnv.NODE_OPTIONS,
+      EnvironmentVars.processEnv().lookup('NODE_OPTIONS') || undefined,
+    );
+    if (nodeOptions.replace) {
+      variables.replace('NODE_OPTIONS', nodeOptions.value);
+    } else {
+      variables.prepend('NODE_OPTIONS', nodeOptions.value);
+    }
     variables.append('VSCODE_INSPECTOR_OPTIONS', bootloaderEnv.VSCODE_INSPECTOR_OPTIONS);
   }
 
