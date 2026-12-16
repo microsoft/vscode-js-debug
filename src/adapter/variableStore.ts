@@ -17,6 +17,7 @@ import * as errors from '../dap/errors';
 import { ProtocolError } from '../dap/protocolError';
 import { ClientCapabilities, IClientCapabilies } from './clientCapabilities';
 import { IWasmVariable, IWasmVariableEvaluation, WasmScope } from './dwarf/wasmSymbolProvider';
+import { returnValueStr } from './evaluator';
 import { AnsiStyles } from './messageFormat';
 import * as objectPreview from './objectPreview';
 import { MapPreview, SetPreview } from './objectPreview/betterTypes';
@@ -43,7 +44,7 @@ const getVariableId = (() => {
   return () => (last++ % max) + 1;
 })();
 
-const toCallArgument = (value: string | Cdp.Runtime.RemoteObject) => {
+export const toCallArgument = (value: string | Cdp.Runtime.RemoteObject) => {
   if (typeof value === 'string') {
     return { value };
   }
@@ -1474,6 +1475,13 @@ class Scope implements IVariableContainer {
     return variables;
   }
 
+  public updateExtraProperty(accessor: string, value: Cdp.Runtime.RemoteObject) {
+    const prop = this.extraProperties.find(p => p.accessor === accessor);
+    if (prop) {
+      prop.value = value;
+    }
+  }
+
   /** Maps any rename for the identifier in the current scope. */
   public async getRename(forIdentifier: string) {
     const renames = await this.renameProvider.provideOnStackframe(this.ref.stackFrame);
@@ -1495,7 +1503,12 @@ class Scope implements IVariableContainer {
     }
 
     const newValue = toCallArgument(evaluated.result);
-    const ok = this.ref.isObjectBased
+    const returnProp = this.extraProperties.find(
+      p => p.name === name && p.accessor === returnValueStr,
+    );
+    const ok = returnProp
+      ? !!(await this.context.cdp.Debugger.setReturnValue({ newValue }))
+      : this.ref.isObjectBased
       ? await this.setObjectProperty(name, newValue)
       : await this.context.cdp.Debugger.setVariableValue({
         callFrameId: this.ref.callFrameId,
@@ -1507,7 +1520,15 @@ class Scope implements IVariableContainer {
       throw new ProtocolError(errors.createUserError(l10n.t('Unable to set variable value')));
     }
 
-    return this.context.createVariableByType({ name }, evaluated.result);
+    if (returnProp) {
+      returnProp.value = evaluated.result;
+      this.ref.stackFrame.updateReturnValue?.(evaluated.result);
+    }
+
+    return this.context.createVariableByType(
+      { name, accessor: returnProp?.accessor },
+      evaluated.result,
+    );
   }
 
   /**

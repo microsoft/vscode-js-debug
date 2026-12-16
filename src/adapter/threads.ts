@@ -14,6 +14,7 @@ import { Base0Position, Base1Position, Range } from '../common/positions';
 import { delay, getDeferred, IDeferred } from '../common/promiseUtil';
 import { IRenameProvider } from '../common/sourceMaps/renameProvider';
 import * as sourceUtils from '../common/sourceUtils';
+import { wrapObjectLiteral } from '../common/sourceUtils';
 import { StackTraceParser } from '../common/stackTraceParser';
 import { PositionToOffset } from '../common/stringUtils';
 import * as urlUtils from '../common/urlUtils';
@@ -31,7 +32,7 @@ import { IClientCapabilies } from './clientCapabilities';
 import { ICompletions } from './completions';
 import { ExceptionMessage, IConsole, QueryObjectsMessage } from './console';
 import { customBreakpoints } from './customBreakpoints';
-import { IEvaluator, LocationEvaluateOptions } from './evaluator';
+import { IEvaluator, LocationEvaluateOptions, returnValueStr } from './evaluator';
 import { IExceptionPauseService } from './exceptionPauseService';
 import * as objectPreview from './objectPreview';
 import { getContextForType, PreviewContextType } from './objectPreview/contexts';
@@ -53,7 +54,7 @@ import {
   serializeForClipboard,
   serializeForClipboardTmpl,
 } from './templates/serializeForClipboard';
-import { IVariableStoreLocationProvider, VariableStore } from './variableStore';
+import { IVariableStoreLocationProvider, toCallArgument, VariableStore } from './variableStore';
 
 export class ExecutionContext {
   public readonly sourceMapLoads = new Map<string, Promise<IUiLocation[]>>();
@@ -692,6 +693,85 @@ export class Thread implements IVariableStoreLocationProvider {
       variablesReference: variable.variablesReference,
       namedVariables: variable.namedVariables,
       indexedVariables: variable.indexedVariables,
+      memoryReference: variable.memoryReference,
+      valueLocationReference: variable.valueLocationReference,
+    };
+  }
+
+  public get hasReturnValue(): boolean {
+    return this.evaluator.hasReturnValue;
+  }
+
+  public updateReturnValue(value: Cdp.Runtime.RemoteObject): void {
+    this.evaluator.setReturnedValue(value);
+  }
+
+  public async setReturnValue(
+    valueExpression: string,
+    frameId?: number,
+  ): Promise<Dap.SetExpressionResult> {
+    let stackFrame: StackFrame | InlinedFrame | undefined;
+    if (frameId !== undefined) {
+      stackFrame = this._pausedDetails?.stackTrace.frame(frameId);
+      if (!stackFrame) {
+        throw new ProtocolError(this._stackFrameNotFoundError());
+      }
+    }
+
+    const callFrameId = stackFrame
+      ? stackFrame.root.callFrameId()
+      : this._pausedDetails?.event.callFrames[0]?.callFrameId;
+    if (
+      !callFrameId
+      || callFrameId !== this._pausedDetails?.event.callFrames[0]?.callFrameId
+    ) {
+      throw new ProtocolError(errors.createUserError(l10n.t('Unable to set return value')));
+    }
+
+    const response = await this.evaluator.evaluate(
+      {
+        expression: wrapObjectLiteral(valueExpression),
+        callFrameId,
+      },
+      { isInternalScript: false, stackFrame: stackFrame?.root },
+    );
+
+    if (!response) {
+      throw new ProtocolError(errors.createSilentError(l10n.t('Unable to evaluate')));
+    }
+    if (response.exceptionDetails) {
+      let text = response.exceptionDetails.exception
+        ? objectPreview.previewException(response.exceptionDetails.exception).title
+        : response.exceptionDetails.text;
+      if (!text.startsWith('Uncaught')) text = 'Uncaught ' + text;
+      throw new ProtocolError(errors.createSilentError(text));
+    }
+
+    const setResult = await this._cdp.Debugger.setReturnValue({
+      newValue: toCallArgument(response.result),
+    });
+    if (!setResult) {
+      throw new ProtocolError(errors.createUserError(l10n.t('Unable to set return value')));
+    }
+
+    if (stackFrame?.root instanceof StackFrame) {
+      stackFrame.root.updateReturnValue(response.result);
+    } else {
+      this.evaluator.setReturnedValue(response.result);
+    }
+
+    const variables = this._pausedVariables ?? this.replVariables;
+    const variable = await variables
+      .createFloatingVariable(returnValueStr, response.result)
+      .toDap(PreviewContextType.Repl);
+
+    return {
+      value: variable.value,
+      variablesReference: variable.variablesReference,
+      indexedVariables: variable.indexedVariables,
+      namedVariables: variable.namedVariables,
+      presentationHint: variable.presentationHint,
+      type: variable.type,
       memoryReference: variable.memoryReference,
       valueLocationReference: variable.valueLocationReference,
     };
