@@ -390,4 +390,95 @@ describe('Thread interrupted steps', () => {
 
     close();
   });
+
+  it('updates V8 and evaluator return value in setReturnValue', async () => {
+    const transport = new NullTransport();
+    const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
+    const evaluate = stub().resolves({
+      result: { type: 'number', value: 99, description: '99' },
+    });
+    const setReturnedValue = stub();
+    const container = new SourceContainer(
+      upcastPartial<Dap.Api>({ loadedSource: stub() }),
+      upcastPartial({}),
+      Logger.null,
+      { ...edgeLaunchConfigDefaults, sourceMaps: false },
+      upcastPartial({}),
+      upcastPartial<ISourcePathResolver>({ urlToAbsolutePath: async () => undefined }),
+      upcastPartial<ScriptSkipper>({
+        setSourceContainer: stub(),
+        initializeSkippingValueForSource: stub(),
+      }),
+      upcastPartial({}),
+      upcastPartial({}),
+    );
+    const thread = new Thread(
+      container,
+      connection.rootSession(),
+      upcastPartial<Dap.Api>({ loadedSource: stub(), thread: stub(), stopped: stub() }),
+      upcastPartial<ITarget>({
+        initialize: stub(),
+        scriptUrlToUrl: url => url,
+        supportsCustomBreakpoints: () => false,
+      }),
+      upcastPartial({}),
+      Logger.null,
+      upcastPartial<IEvaluator>({
+        evaluate,
+        setReturnedValue,
+        hasReturnValue: true,
+      }),
+      upcastPartial({}),
+      { ...edgeLaunchConfigDefaults, sourceMaps: false },
+      upcastPartial<BreakpointManager>({
+        isEntrypointBreak: () => false,
+        disableEntrypointBreaks: async () => undefined,
+        shouldPauseAt: async () => true,
+        registerBreakpointsHit: stub(),
+      }),
+      upcastPartial({}),
+      upcastPartial<IExceptionPauseService>({ apply: stub() }),
+      upcastPartial<SmartStepper>({ getSmartStepDirection: async () => undefined }),
+      new ShutdownParticipants(),
+      {},
+    );
+    thread.dapInitialized();
+
+    const sent: CdpProtocol.ICommand[] = [];
+    transport.onDidSendEmitter.event(msg => {
+      const request = msg as CdpProtocol.ICommand;
+      sent.push(request);
+      queueMicrotask(() => transport.injectMessage({ id: request.id!, result: {} }));
+    });
+
+    await (
+      thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
+    )._onPaused({
+      reason: 'other',
+      hitBreakpoints: [],
+      callFrames: [{
+        callFrameId: 'cf-top',
+        functionName: 'fn',
+        functionLocation: { scriptId: 's1', lineNumber: 0, columnNumber: 0 },
+        location: { scriptId: 's1', lineNumber: 2, columnNumber: 0 },
+        url: 'file:///fn.js',
+        scopeChain: [],
+        this: { type: 'undefined' },
+        returnValue: { type: 'number', value: 1, description: '1' },
+      }],
+    });
+
+    const result = await thread.setReturnValue('{ a: 99 }');
+    expect(result.value).to.equal('99');
+    expect(evaluate.firstCall.args[0]).to.deep.equal({
+      expression: '({ a: 99 })',
+      callFrameId: 'cf-top',
+    });
+    const setReturnCmd = sent.find(c => c.method === 'Debugger.setReturnValue');
+    expect(setReturnCmd?.params).to.deep.equal({ newValue: { value: 99 } });
+    expect(setReturnedValue.calledWithExactly({ type: 'number', value: 99, description: '99' })).to
+      .be.true;
+
+    connection.close();
+  });
 });
