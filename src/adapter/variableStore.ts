@@ -1491,6 +1491,17 @@ class Scope implements IVariableContainer {
 
   /** Sets a property of the scope */
   public async setProperty(name: string, expression: string): Promise<Variable> {
+    const returnProp = this.extraProperties.find(
+      p => p.name === name && p.accessor === returnValueStr,
+    );
+    if (returnProp && typeof this.ref.stackFrame.setReturnValue === 'function') {
+      await this.ref.stackFrame.setReturnValue(expression);
+      return this.context.createVariableByType(
+        { name, accessor: returnProp.accessor },
+        returnProp.value,
+      );
+    }
+
     const evaluated = await this.context.cdp.Debugger.evaluateOnCallFrame({
       expression: `${expression} ${getSourceSuffix()}`,
       callFrameId: this.ref.callFrameId,
@@ -1503,9 +1514,6 @@ class Scope implements IVariableContainer {
     }
 
     const newValue = toCallArgument(evaluated.result);
-    const returnProp = this.extraProperties.find(
-      p => p.name === name && p.accessor === returnValueStr,
-    );
     const ok = returnProp
       ? !!(await this.context.cdp.Debugger.setReturnValue({ newValue }))
       : this.ref.isObjectBased
