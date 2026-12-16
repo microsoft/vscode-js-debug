@@ -479,6 +479,10 @@ export class StackFrame implements IStackFrameElement {
     this._thread.updateReturnValue(value);
   }
 
+  public setReturnValue(expression: string): Promise<Dap.SetExpressionResult> {
+    return this._thread.setReturnValue(expression, this.frameId);
+  }
+
   /** @inheritdoc */
   async scopes(): Promise<Dap.ScopesResult> {
     const currentScope = this._scope;

@@ -491,8 +491,10 @@ describe('Thread interrupted steps', () => {
     const result = await thread.setReturnValue(' { a: 99 }  ');
     expect(result.value).to.equal('99');
     expect(evaluate.firstCall.args[0]).to.deep.equal({
-      expression: '({ a: 99 })',
+      expression: '({ a: 99 }\n)',
       callFrameId: 'cf-top',
+      includeCommandLineAPI: true,
+      generatePreview: true,
     });
     const setReturnCmd = sent.find(c => c.method === 'Debugger.setReturnValue');
     expect(setReturnCmd?.params).to.deep.equal({ newValue: { value: 99 } });
@@ -503,6 +505,12 @@ describe('Thread interrupted steps', () => {
       value: 99,
       description: '99',
     });
+
+    const emptyErr = await thread.setReturnValue('   ').then(() => undefined, (e: Error) => e);
+    expect(emptyErr?.message).to.contain('Cannot set an empty value');
+
+    await thread.setReturnValue('function named() {}');
+    expect(evaluate.secondCall.args[0].expression).to.equal('(function named() {}\n)');
 
     await thread.refreshStackTrace();
     const refreshedStack = (await thread.stackTrace({
@@ -515,6 +523,13 @@ describe('Thread interrupted steps', () => {
       variablesReference: refreshedScopes.scopes[0].variablesReference,
     });
     expect(vars.find(v => v.name === 'Return value')?.value).to.equal('99');
+
+    await thread.pausedVariables()!.setVariable({
+      variablesReference: refreshedScopes.scopes[0].variablesReference,
+      name: 'Return value',
+      value: '$returnValue + 1',
+    });
+    expect(evaluate.thirdCall.args[0].expression).to.equal('($returnValue + 1\n)');
 
     connection.close();
   });

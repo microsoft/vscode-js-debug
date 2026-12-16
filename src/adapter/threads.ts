@@ -14,7 +14,6 @@ import { Base0Position, Base1Position, Range } from '../common/positions';
 import { delay, getDeferred, IDeferred } from '../common/promiseUtil';
 import { IRenameProvider } from '../common/sourceMaps/renameProvider';
 import * as sourceUtils from '../common/sourceUtils';
-import { wrapObjectLiteral } from '../common/sourceUtils';
 import { StackTraceParser } from '../common/stackTraceParser';
 import { PositionToOffset } from '../common/stringUtils';
 import * as urlUtils from '../common/urlUtils';
@@ -733,10 +732,17 @@ export class Thread implements IVariableStoreLocationProvider {
       throw new ProtocolError(errors.createUserError(l10n.t('Unable to set return value')));
     }
 
+    const trimmed = valueExpression.trim();
+    if (!trimmed) {
+      throw new ProtocolError(errors.createUserError(l10n.t('Cannot set an empty value')));
+    }
+
     const response = await this.evaluator.evaluate(
       {
-        expression: wrapObjectLiteral(valueExpression.trim()),
+        expression: `(${trimmed}\n)`,
         callFrameId,
+        includeCommandLineAPI: true,
+        generatePreview: true,
       },
       { isInternalScript: false, stackFrame: stackFrame?.root },
     );
