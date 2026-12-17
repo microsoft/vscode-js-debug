@@ -685,17 +685,19 @@ describe('node runtime', () => {
       // the translated local path, not the original remote URL.
       createFileTree(testFixturesDir, {
         remote: {
-          'index.js': [
-            "'use strict';",
-            'debugger;',
-            '//# sourceMappingURL=../maps/index.js.map',
-          ],
+          out: {
+            'index.js': [
+              "'use strict';",
+              'debugger;',
+              '//# sourceMappingURL=../maps/index.js.map',
+            ],
+          },
         },
         local: {
           maps: {
             'index.js.map': JSON.stringify({
               version: 3,
-              file: '../remote/index.js',
+              file: '../out/index.js',
               sources: ['../src/index.js'],
               sourcesContent: null,
               names: [],
@@ -708,9 +710,9 @@ describe('node runtime', () => {
         },
       });
 
-      const handle = await r.runScript('remote/index.js', {
-        remoteRoot: join(testFixturesDir, 'remote'),
-        localRoot: join(testFixturesDir, 'local'),
+      const handle = await r.runScript('remote/out/index.js', {
+        remoteRoot: join(testFixturesDir, 'remote', 'out'),
+        localRoot: join(testFixturesDir, 'local', 'out'),
         outFiles: [],
       });
 
