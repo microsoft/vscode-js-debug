@@ -58,11 +58,9 @@ describe('NodeTarget', () => {
         );
 
         expect(await target.attach()).to.equal(api);
-        if (launchConfig.autoAttachChildProcesses) {
-          expect(cdp.NodeWorker.enable.args).to.deep.equal([[{ waitForDebuggerOnStart: true }]]);
-        } else {
-          expect(cdp.NodeWorker.enable.called).to.be.false;
-        }
+        expect(cdp.NodeWorker.enable.args).to.deep.equal([[
+          { waitForDebuggerOnStart: launchConfig.autoAttachChildProcesses === true },
+        ]]);
       });
     }
   }

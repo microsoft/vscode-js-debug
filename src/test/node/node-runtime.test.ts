@@ -272,7 +272,8 @@ describe('node runtime', () => {
         'test.js': [
           'const { Worker } = require("worker_threads");',
           'const path = require("path");',
-          'const worker = new Worker(path.join(__dir' + 'name, "worker.js"));',
+          'const worker = new Worker(path.join(__dir'
+          + 'name, "worker.js"), { execArgv: ["--inspect-brk=0"] });',
           'worker.on("message", message => console.log(message));',
         ],
         'worker.js': [
@@ -284,11 +285,20 @@ describe('node runtime', () => {
 
       let sessions = 0;
       r.onSessionCreated(() => sessions++);
-      const handle = await r.runScript('test.js', { autoAttachChildProcesses: false });
+      const handle = await r.runScript('test.js', {
+        autoAttachChildProcesses: false,
+        runtimeArgs: ['--inspect-brk=0'],
+      });
       const finished = handle.dap.once('output', event => event.output.includes('worker finished'));
       const terminated = handle.dap.once('terminated');
+      const stopped = handle.dap.once('stopped');
 
       await handle.load();
+      const threadId = (await stopped).threadId;
+      if (threadId === undefined) {
+        throw new Error('Expected the main thread to stop on entry');
+      }
+      await handle.dap.continue({ threadId });
       await finished;
       await terminated;
       expect(sessions).to.equal(1);
