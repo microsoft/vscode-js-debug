@@ -568,7 +568,7 @@ This changelog records changes to stable releases since 1.50.2. "TBA" changes he
 ### v1.56.0 - 2021-04-07
 
 - feat: 'intelligently' suggest using diagnostic tool for breakpoint issues ([vscode#57590](https://github.com/microsoft/vscode/issues/57590))
-- feat: add cdp sharing for extensions to interact with debugging, see [docs](./CDP_SHARE.md) ([#892](https://github.com/microsoft/vscode-js-debug/issues/893))
+- feat: add cdp sharing for extensions to interact with debugging, see [docs](./EXTENSION_AUTHORS.md) ([#892](https://github.com/microsoft/vscode-js-debug/issues/893))
 - fix: runtimeVersion overwriting default PATH ([vscode#120140](https://github.com/microsoft/vscode/issues/120140))
 - fix: skipFiles not skipping ranges in sourcemapped scripts ([vscode#118282](https://github.com/microsoft/vscode/issues/118282))
 - chore: update wording on debug terminal label to match new profiles
