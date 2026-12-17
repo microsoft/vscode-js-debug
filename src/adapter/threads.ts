@@ -31,7 +31,7 @@ import { IClientCapabilies } from './clientCapabilities';
 import { ICompletions } from './completions';
 import { ExceptionMessage, IConsole, QueryObjectsMessage } from './console';
 import { customBreakpoints } from './customBreakpoints';
-import { IEvaluator, LocationEvaluateOptions, returnValueStr } from './evaluator';
+import { IEvaluator, LocationEvaluateOptions } from './evaluator';
 import { IExceptionPauseService } from './exceptionPauseService';
 import * as objectPreview from './objectPreview';
 import { getContextForType, PreviewContextType } from './objectPreview/contexts';
@@ -53,7 +53,7 @@ import {
   serializeForClipboard,
   serializeForClipboardTmpl,
 } from './templates/serializeForClipboard';
-import { IVariableStoreLocationProvider, toCallArgument, VariableStore } from './variableStore';
+import { IVariableStoreLocationProvider, VariableStore } from './variableStore';
 
 export class ExecutionContext {
   public readonly sourceMapLoads = new Map<string, Promise<IUiLocation[]>>();
@@ -697,99 +697,9 @@ export class Thread implements IVariableStoreLocationProvider {
     };
   }
 
-  public get hasReturnValue(): boolean {
-    return this.evaluator.hasReturnValue;
-  }
-
-  public updateReturnValue(value: Cdp.Runtime.RemoteObject): void {
+  /** Updates the value `$returnValue` refers to in evaluations. */
+  public setReturnedValue(value: Cdp.Runtime.RemoteObject) {
     this.evaluator.setReturnedValue(value);
-  }
-
-  public async setReturnValue(
-    valueExpression: string,
-    frameId?: number,
-  ): Promise<Dap.SetExpressionResult> {
-    let stackFrame: StackFrame | InlinedFrame | undefined;
-    if (frameId !== undefined) {
-      stackFrame = this._pausedDetails?.stackTrace.frame(frameId);
-      if (!stackFrame) {
-        throw new ProtocolError(this._stackFrameNotFoundError());
-      }
-    } else {
-      const topFrame = this._pausedDetails?.stackTrace.frames[0];
-      if (topFrame && isStackFrameElement(topFrame)) {
-        stackFrame = topFrame;
-      }
-    }
-
-    const callFrameId = stackFrame
-      ? stackFrame.root.callFrameId()
-      : this._pausedDetails?.event.callFrames[0]?.callFrameId;
-    if (
-      !callFrameId
-      || callFrameId !== this._pausedDetails?.event.callFrames[0]?.callFrameId
-    ) {
-      throw new ProtocolError(errors.createUserError(l10n.t('Unable to set return value')));
-    }
-
-    const trimmed = valueExpression.trim();
-    if (!trimmed) {
-      throw new ProtocolError(errors.createUserError(l10n.t('Cannot set an empty value')));
-    }
-
-    const response = await this.evaluator.evaluate(
-      {
-        expression: `(${trimmed}\n)`,
-        callFrameId,
-        includeCommandLineAPI: true,
-        generatePreview: true,
-      },
-      { isInternalScript: false, stackFrame: stackFrame?.root },
-    );
-
-    if (!response) {
-      throw new ProtocolError(errors.createSilentError(l10n.t('Unable to evaluate')));
-    }
-    if (response.exceptionDetails) {
-      let text = response.exceptionDetails.exception
-        ? objectPreview.previewException(response.exceptionDetails.exception).title
-        : response.exceptionDetails.text;
-      if (!text.startsWith('Uncaught')) text = 'Uncaught ' + text;
-      throw new ProtocolError(errors.createSilentError(text));
-    }
-
-    const setResult = await this._cdp.Debugger.setReturnValue({
-      newValue: toCallArgument(response.result),
-    });
-    if (!setResult) {
-      throw new ProtocolError(errors.createUserError(l10n.t('Unable to set return value')));
-    }
-
-    if (stackFrame?.root instanceof StackFrame) {
-      stackFrame.root.updateReturnValue(response.result);
-    } else {
-      const topCdpFrame = this._pausedDetails?.event.callFrames[0];
-      if (topCdpFrame) {
-        topCdpFrame.returnValue = response.result;
-      }
-      this.evaluator.setReturnedValue(response.result);
-    }
-
-    const variables = this._pausedVariables ?? this.replVariables;
-    const variable = await variables
-      .createFloatingVariable(returnValueStr, response.result)
-      .toDap(PreviewContextType.Repl);
-
-    return {
-      value: variable.value,
-      variablesReference: variable.variablesReference,
-      indexedVariables: variable.indexedVariables,
-      namedVariables: variable.namedVariables,
-      presentationHint: variable.presentationHint,
-      type: variable.type,
-      memoryReference: variable.memoryReference,
-      valueLocationReference: variable.valueLocationReference,
-    };
   }
 
   private getHoverEvalTimeout() {

@@ -13,7 +13,6 @@ import { ILogger, LogTag } from '../common/logging';
 import { Logger } from '../common/logging/logger';
 import { upcastPartial } from '../common/objUtils';
 import { getDeferred } from '../common/promiseUtil';
-import { IRenameProvider, RenameMapping } from '../common/sourceMaps/renameProvider';
 import { ISourcePathResolver } from '../common/sourcePathResolver';
 import {
   AnyLaunchConfiguration,
@@ -286,10 +285,7 @@ describe('Thread interrupted steps', () => {
         scriptUrlToUrl: url => url,
         supportsCustomBreakpoints: () => false,
       }),
-      upcastPartial<IRenameProvider>({
-        provideOnStackframe: async () =>
-          upcastPartial<RenameMapping>({ getOriginalName: () => undefined }),
-      }),
+      upcastPartial({}),
       logger,
       upcastPartial<IEvaluator>({ setReturnedValue: stub() }),
       upcastPartial({}),
@@ -393,144 +389,5 @@ describe('Thread interrupted steps', () => {
     ).to.be.true;
 
     close();
-  });
-
-  it('updates V8 and evaluator return value in setReturnValue', async () => {
-    const transport = new NullTransport();
-    const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
-    const evaluate = stub().resolves({
-      result: { type: 'number', value: 99, description: '99' },
-    });
-    const setReturnedValue = stub();
-    const container = new SourceContainer(
-      upcastPartial<Dap.Api>({ loadedSource: stub() }),
-      upcastPartial({}),
-      Logger.null,
-      { ...edgeLaunchConfigDefaults, sourceMaps: false },
-      upcastPartial({}),
-      upcastPartial<ISourcePathResolver>({ urlToAbsolutePath: async () => undefined }),
-      upcastPartial<ScriptSkipper>({
-        setSourceContainer: stub(),
-        initializeSkippingValueForSource: stub(),
-      }),
-      upcastPartial({}),
-      upcastPartial({}),
-    );
-    const thread = new Thread(
-      container,
-      connection.rootSession(),
-      upcastPartial<Dap.Api>({
-        loadedSource: stub(),
-        thread: stub(),
-        stopped: stub(),
-        continued: stub(),
-      }),
-      upcastPartial<ITarget>({
-        initialize: stub(),
-        scriptUrlToUrl: url => url,
-        supportsCustomBreakpoints: () => false,
-      }),
-      upcastPartial<IRenameProvider>({
-        provideOnStackframe: async () =>
-          upcastPartial<RenameMapping>({ getOriginalName: () => undefined }),
-      }),
-      Logger.null,
-      upcastPartial<IEvaluator>({
-        evaluate,
-        setReturnedValue,
-        hasReturnValue: true,
-      }),
-      upcastPartial({}),
-      { ...edgeLaunchConfigDefaults, sourceMaps: false },
-      upcastPartial<BreakpointManager>({
-        isEntrypointBreak: () => false,
-        disableEntrypointBreaks: async () => undefined,
-        shouldPauseAt: async () => true,
-        registerBreakpointsHit: stub(),
-      }),
-      upcastPartial({}),
-      upcastPartial<IExceptionPauseService>({ apply: stub() }),
-      upcastPartial<SmartStepper>({ getSmartStepDirection: async () => undefined }),
-      new ShutdownParticipants(),
-      {},
-    );
-    thread.dapInitialized();
-
-    const sent: CdpProtocol.ICommand[] = [];
-    transport.onDidSendEmitter.event(msg => {
-      const request = msg as CdpProtocol.ICommand;
-      sent.push(request);
-      const result =
-        request.method === 'Runtime.getProperties' || request.method === 'Runtime.callFunctionOn'
-          ? { result: [] }
-          : {};
-      queueMicrotask(() => transport.injectMessage({ id: request.id!, result }));
-    });
-
-    const pausedEvent: Cdp.Debugger.PausedEvent = {
-      reason: 'other',
-      hitBreakpoints: [],
-      callFrames: [{
-        callFrameId: 'cf-top',
-        functionName: 'fn',
-        functionLocation: { scriptId: 's1', lineNumber: 0, columnNumber: 0 },
-        location: { scriptId: 's1', lineNumber: 2, columnNumber: 0 },
-        url: 'file:///fn.js',
-        scopeChain: [{ type: 'local', object: { type: 'object', objectId: 'scope-0' } }],
-        this: { type: 'undefined' },
-        returnValue: { type: 'number', value: 1, description: '1' },
-      }],
-    };
-    await (
-      thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
-    )._onPaused(pausedEvent);
-
-    const initialStack = (await thread.stackTrace({ threadId: thread.id })) as Dap.StackTraceResult;
-    await thread.scopes({ frameId: initialStack.stackFrames[0].id });
-
-    const result = await thread.setReturnValue(' { a: 99 }  ');
-    expect(result.value).to.equal('99');
-    expect(evaluate.firstCall.args[0]).to.deep.equal({
-      expression: '({ a: 99 }\n)',
-      callFrameId: 'cf-top',
-      includeCommandLineAPI: true,
-      generatePreview: true,
-    });
-    const setReturnCmd = sent.find(c => c.method === 'Debugger.setReturnValue');
-    expect(setReturnCmd?.params).to.deep.equal({ newValue: { value: 99 } });
-    expect(setReturnedValue.calledWithExactly({ type: 'number', value: 99, description: '99' })).to
-      .be.true;
-    expect(pausedEvent.callFrames[0].returnValue).to.deep.equal({
-      type: 'number',
-      value: 99,
-      description: '99',
-    });
-
-    const emptyErr = await thread.setReturnValue('   ').then(() => undefined, (e: Error) => e);
-    expect(emptyErr?.message).to.contain('Cannot set an empty value');
-
-    await thread.setReturnValue('function named() {}');
-    expect(evaluate.secondCall.args[0].expression).to.equal('(function named() {}\n)');
-
-    await thread.refreshStackTrace();
-    const refreshedStack = (await thread.stackTrace({
-      threadId: thread.id,
-    })) as Dap.StackTraceResult;
-    const refreshedScopes = (await thread.scopes({
-      frameId: refreshedStack.stackFrames[0].id,
-    })) as Dap.ScopesResult;
-    const vars = await thread.pausedVariables()!.getVariables({
-      variablesReference: refreshedScopes.scopes[0].variablesReference,
-    });
-    expect(vars.find(v => v.name === 'Return value')?.value).to.equal('99');
-
-    await thread.pausedVariables()!.setVariable({
-      variablesReference: refreshedScopes.scopes[0].variablesReference,
-      name: 'Return value',
-      value: '$returnValue + 1',
-    });
-    expect(evaluate.thirdCall.args[0].expression).to.equal('($returnValue + 1\n)');
-
-    connection.close();
   });
 });

@@ -44,7 +44,7 @@ const getVariableId = (() => {
   return () => (last++ % max) + 1;
 })();
 
-export const toCallArgument = (value: string | Cdp.Runtime.RemoteObject) => {
+const toCallArgument = (value: string | Cdp.Runtime.RemoteObject) => {
   if (typeof value === 'string') {
     return { value };
   }
@@ -1475,13 +1475,6 @@ class Scope implements IVariableContainer {
     return variables;
   }
 
-  public updateExtraProperty(accessor: string, value: Cdp.Runtime.RemoteObject) {
-    const prop = this.extraProperties.find(p => p.accessor === accessor);
-    if (prop) {
-      prop.value = value;
-    }
-  }
-
   /** Maps any rename for the identifier in the current scope. */
   public async getRename(forIdentifier: string) {
     const renames = await this.renameProvider.provideOnStackframe(this.ref.stackFrame);
@@ -1491,17 +1484,6 @@ class Scope implements IVariableContainer {
 
   /** Sets a property of the scope */
   public async setProperty(name: string, expression: string): Promise<Variable> {
-    const returnProp = this.extraProperties.find(
-      p => p.name === name && p.accessor === returnValueStr,
-    );
-    if (returnProp && typeof this.ref.stackFrame.setReturnValue === 'function') {
-      await this.ref.stackFrame.setReturnValue(expression);
-      return this.context.createVariableByType(
-        { name, accessor: returnProp.accessor },
-        returnProp.value,
-      );
-    }
-
     const evaluated = await this.context.cdp.Debugger.evaluateOnCallFrame({
       expression: `${expression} ${getSourceSuffix()}`,
       callFrameId: this.ref.callFrameId,
@@ -1514,8 +1496,11 @@ class Scope implements IVariableContainer {
     }
 
     const newValue = toCallArgument(evaluated.result);
-    const ok = returnProp
-      ? !!(await this.context.cdp.Debugger.setReturnValue({ newValue }))
+    const returnValue = this.extraProperties.find(
+      p => p.name === name && p.accessor === returnValueStr,
+    );
+    const ok = returnValue
+      ? await this.context.cdp.Debugger.setReturnValue({ newValue })
       : this.ref.isObjectBased
       ? await this.setObjectProperty(name, newValue)
       : await this.context.cdp.Debugger.setVariableValue({
@@ -1528,13 +1513,13 @@ class Scope implements IVariableContainer {
       throw new ProtocolError(errors.createUserError(l10n.t('Unable to set variable value')));
     }
 
-    if (returnProp) {
-      returnProp.value = evaluated.result;
-      this.ref.stackFrame.updateReturnValue?.(evaluated.result);
+    if (returnValue) {
+      returnValue.value = evaluated.result;
+      this.ref.stackFrame.updateReturnValue(evaluated.result);
     }
 
     return this.context.createVariableByType(
-      { name, accessor: returnProp?.accessor },
+      { name, accessor: returnValue?.accessor },
       evaluated.result,
     );
   }

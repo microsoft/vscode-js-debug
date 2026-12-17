@@ -461,26 +461,10 @@ export class StackFrame implements IStackFrameElement {
     return this._scope ? this._scope.callFrameId : undefined;
   }
 
-  public updateReturnValue(value: Cdp.Runtime.RemoteObject): void {
-    if (!this.isAsync) {
-      (this.callFrame as Cdp.Debugger.CallFrame).returnValue = value;
-    }
-    if (this._scope) {
-      this._scope.returnValue = value;
-      const scopeVar = this._scope.variables[0];
-      if (
-        scopeVar
-        && 'updateExtraProperty' in scopeVar
-        && typeof scopeVar.updateExtraProperty === 'function'
-      ) {
-        scopeVar.updateExtraProperty(returnValueStr, value);
-      }
-    }
-    this._thread.updateReturnValue(value);
-  }
-
-  public setReturnValue(expression: string): Promise<Dap.SetExpressionResult> {
-    return this._thread.setReturnValue(expression, this.frameId);
+  /** Updates the return value after it was changed with `Debugger.setReturnValue`. */
+  public updateReturnValue(value: Cdp.Runtime.RemoteObject) {
+    (this.callFrame as Cdp.Debugger.CallFrame).returnValue = value;
+    this._thread.setReturnedValue(value);
   }
 
   /** @inheritdoc */

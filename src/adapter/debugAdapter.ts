@@ -29,7 +29,7 @@ import { ICompletions } from './completions';
 import { IConsole } from './console';
 import { Diagnostics } from './diagnosics';
 import { DiagnosticToolSuggester } from './diagnosticToolSuggester';
-import { IEvaluator, returnValueStr } from './evaluator';
+import { IEvaluator } from './evaluator';
 import { IExceptionPauseService, PauseOnExceptionsState } from './exceptionPauseService';
 import { IPerformanceProvider } from './performance';
 import { IProfileController } from './profileController';
@@ -513,10 +513,6 @@ export class DebugAdapter implements IDisposable {
   async _onSetExpression(params: Dap.SetExpressionParams): Promise<Dap.SetExpressionResult> {
     if (!this._thread) {
       throw new ProtocolError(errors.threadNotAvailable());
-    }
-
-    if (params.expression.trim() === returnValueStr && this._thread.hasReturnValue) {
-      return await this._thread.setReturnValue(params.value, params.frameId);
     }
 
     const r = await this._thread.evaluate({
