@@ -327,10 +327,7 @@ export class NodeLauncher extends NodeLauncherBase<INodeLaunchConfiguration> {
    * we can find it. Otherwise we fall back to evaluating it directly.
    * @see https://github.com/microsoft/vscode-js-debug/issues/291
    */
-  private async tryGetCompiledFile(
-    targetProgram: string,
-    params: Pick<INodeLaunchConfiguration, 'runtimeExecutable' | 'runtimeArgs'>,
-  ) {
+  private async tryGetCompiledFile(targetProgram: string, params: INodeLaunchConfiguration) {
     targetProgram = fixDriveLetterAndSlashes(targetProgram);
 
     const ext = extname(targetProgram);
@@ -343,6 +340,14 @@ export class NodeLauncher extends NodeLauncherBase<INodeLaunchConfiguration> {
       : true;
     if (!resolve) {
       return targetProgram;
+    }
+
+    // Node can run TypeScript itself, so don't swap in possibly-stale compiled output
+    if (/^\.[cm]?ts$/.test(ext)) {
+      const binary = await this.resolveNodePath(params, params.runtimeExecutable || undefined);
+      if (binary.has(Capability.UseTypeScriptNatively)) {
+        return targetProgram;
+      }
     }
 
     const mapped = await this.bpPredictor.getPredictionForSource(targetProgram);
