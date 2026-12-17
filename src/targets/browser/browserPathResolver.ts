@@ -65,54 +65,13 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
   ): { url: string; needsWildcard: boolean; segmentMarker?: string } {
     absolutePath = path.normalize(absolutePath);
     const { baseUrl, pathMapping } = this.options;
-    let bestMatch: readonly [string, string] = ['/', pathMapping['/']];
-    let segmentMarker: string | undefined;
-    const sortedMappings = Object.entries(pathMapping).sort(
-      ([p1, directoryA], [p2, directoryB]) =>
-        directoryB.length - directoryA.length || p2.length - p1.length,
-    );
-
-    for (const [prefix, directory] of sortedMappings) {
-      const wildcard = pathMappingWildcardIndex(prefix);
-      if (wildcard < 0) {
-        if (isSubpathOrEqualTo(directory, absolutePath)) {
-          bestMatch = [prefix, directory];
-          break;
-        }
-        continue;
-      }
-
-      const local = path.normalize(directory).split(path.sep);
-      const localWildcard = local.indexOf('*');
-      let segment: string;
-      if (localWildcard < 0) {
-        if (!isSubpathOrEqualTo(directory, absolutePath)) {
-          continue;
-        }
-
-        // A numeric placeholder survives URL encoding and regex escaping unchanged.
-        // Pick one not present in the URL or suffix, then replace it with a segment match.
-        segment = '000000000000';
-        while ([baseUrl ?? '', prefix, absolutePath].some(value => value.includes(segment))) {
-          segment += '7';
-        }
-        segmentMarker = segment;
-      } else {
-        segment = absolutePath.split(path.sep)[localWildcard];
-        if (!segment || localWildcard !== local.lastIndexOf('*')) {
-          continue;
-        }
-        local[localWildcard] = segment;
-        if (!isSubpathOrEqualTo(local.join(path.sep), absolutePath)) {
-          continue;
-        }
-      }
-
-      const remote = prefix.split('/');
-      remote[wildcard] = encodeURIComponent(segment);
-      bestMatch = [remote.join('/'), local.join(path.sep)];
-      break;
-    }
+    const defaultMapping = ['/', pathMapping['/']] as const;
+    const bestMatch = Object.entries(pathMapping)
+      .sort(
+        ([p1, directoryA], [p2, directoryB]) =>
+          directoryB.length - directoryA.length || p2.length - p1.length,
+      )
+      .find(([, directory]) => isSubpathOrEqualTo(directory, absolutePath)) || defaultMapping;
     if (!bestMatch) {
       return { url: utils.absolutePathToFileUrl(absolutePath), needsWildcard: false };
     }
@@ -125,7 +84,20 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     }
 
     let urlPath = utils.platformPathToUrlPath(path.relative(bestMatch[1], absolutePath));
-    const urlPrefix = bestMatch[0].replace(/\/$|^\//g, '');
+    let urlPrefix = bestMatch[0].replace(/\/$|^\//g, '');
+    let segmentMarker: string | undefined;
+    const wildcard = pathMappingWildcardIndex(urlPrefix);
+    if (wildcard >= 0) {
+      // Digits survive URL decoding, regex escaping and case folding, so use an
+      // unused run of them as a placeholder for the segment in absolutePathToUrlRegexp.
+      segmentMarker = '0000000000';
+      while (`${baseUrl}${urlPrefix}${urlPath}`.includes(segmentMarker)) {
+        segmentMarker += '7';
+      }
+      const segments = urlPrefix.split('/');
+      segments[wildcard] = segmentMarker;
+      urlPrefix = segments.join('/');
+    }
     if (urlPrefix) {
       urlPath = urlPrefix + '/' + urlPath;
     }

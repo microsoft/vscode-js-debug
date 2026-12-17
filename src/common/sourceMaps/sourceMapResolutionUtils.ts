@@ -124,33 +124,16 @@ export const defaultPathMappingResolver: PathMappingResolver = async (
     }
 
     const wildcard = pathMappingWildcardIndex(pattern);
-    if (wildcard < 0) {
-      if (pathMappingPatternMatchesPath(pattern, scriptUrlPath)) {
-        return toClientPath(pattern, mappingRHS, scriptUrlPath);
-      }
-      continue;
+    const segment = wildcard >= 0 && scriptUrlPath.split('/')[wildcard];
+    if (segment) {
+      const segments = pattern.split('/');
+      segments[wildcard] = segment;
+      pattern = segments.join('/');
     }
 
-    const segment = scriptUrlPath.split('/')[wildcard];
-    if (!segment) {
-      continue;
+    if (pathMappingPatternMatchesPath(pattern, scriptUrlPath)) {
+      return toClientPath(pattern, mappingRHS, scriptUrlPath);
     }
-    const matched = pattern.split('/');
-    matched[wildcard] = segment;
-    const matchedPattern = matched.join('/');
-    if (!pathMappingPatternMatchesPath(matchedPattern, scriptUrlPath)) {
-      continue;
-    }
-
-    const localSegment = decodeURIComponent(segment);
-    if (localSegment === '.' || localSegment === '..' || /[\\/]/.test(localSegment)) {
-      continue;
-    }
-    const localPath = mappingRHS.replace(
-      /(^|[\\/])\*(?=[\\/]|$)/,
-      (_, boundary: string) => boundary + localSegment,
-    );
-    return toClientPath(matchedPattern, localPath, scriptUrlPath);
   }
 
   return '';

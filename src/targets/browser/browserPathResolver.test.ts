@@ -208,20 +208,6 @@ describe('BrowserPathResolver', () => {
         expect(pattern.test('http://localhost:1234/assets/12.00/scripts/app.js')).to.be.true;
         expect(pattern.test('http://localhost:1234/assets/11/00/scripts/app.js')).to.be.false;
       });
-
-      it('reuses the matched segment for mappings with a local wildcard', async () => {
-        const localFile = path.join(localRoot, '11.00', 'app.js');
-        (fsUtils.exists as ReturnType<typeof stub>).withArgs(localFile).resolves(true);
-        const target = resolver({
-          pathMapping: { '/': webRoot, [serverPath]: path.join(localRoot, '*') },
-        });
-        const url = 'http://localhost:1234/assets/11.00/scripts/app.js';
-        expect(await target.urlToAbsolutePath({ url })).to.equal(localFile);
-
-        const pattern = new RegExp(target.absolutePathToUrlRegexp(localFile));
-        expect(pattern.test(url)).to.be.true;
-        expect(pattern.test('http://localhost:1234/assets/12.00/scripts/app.js')).to.be.false;
-      });
     });
 
     it('selects webRoot correctly', () => {
