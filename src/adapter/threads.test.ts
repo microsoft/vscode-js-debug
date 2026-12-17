@@ -327,11 +327,16 @@ describe('Thread interrupted steps', () => {
     const pause = (
       hitBreakpoints: string[],
       callFrames: Cdp.Debugger.CallFrame[],
-      reason: Cdp.Debugger.PausedEvent['reason'] = 'other',
+      ambiguousReasons?: string[],
     ) =>
       (
         thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
-      )._onPaused({ reason, hitBreakpoints, callFrames });
+      )._onPaused({
+        reason: ambiguousReasons ? 'ambiguous' : 'other',
+        data: ambiguousReasons && { reasons: ambiguousReasons.map(reason => ({ reason })) },
+        hitBreakpoints,
+        callFrames,
+      });
 
     return { thread, stopped, pause, takeSent, logger, close: () => connection.close() };
   }
@@ -399,7 +404,7 @@ describe('Thread interrupted steps', () => {
   it('pauses on ambiguous Break on start colliding with an entrypoint breakpoint', async () => {
     const { pause, takeSent, stopped, close } = await setup();
 
-    await pause(['entry'], [frame('main', 1)], 'ambiguous');
+    await pause(['entry'], [frame('main', 1)], ['Break on start', 'other']);
     expect(takeSent()).to.not.include('Debugger.resume');
     expect(stopped.map(s => s.reason)).to.deep.equal(['pause']);
 
@@ -409,17 +414,17 @@ describe('Thread interrupted steps', () => {
   it('resumes on ambiguous Break on start with entrypoint breakpoint when continueOnAttach is set', async () => {
     const { pause, takeSent, stopped, close } = await setup(2, true);
 
-    await pause(['entry'], [frame('main', 1)], 'ambiguous');
+    await pause(['entry'], [frame('main', 1)], ['Break on start', 'other']);
     expect(takeSent()).to.deep.equal(['Debugger.resume']);
     expect(stopped).to.be.empty;
 
     close();
   });
 
-  it('resumes on ambiguous entrypoint breakpoint during an active step', async () => {
-    const { pause, takeSent, stopped, close } = await stepOverInMain();
+  it('does not treat other ambiguous entrypoint breakpoint pauses as Break on start', async () => {
+    const { pause, takeSent, stopped, close } = await setup();
 
-    await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)], 'ambiguous');
+    await pause(['entry'], [frame('main', 1)], ['instrumentation', 'other']);
     expect(takeSent()).to.include('Debugger.resume');
     expect(stopped).to.be.empty;
 
