@@ -5,8 +5,8 @@
 import { expect } from 'chai';
 import * as os from 'os';
 import * as path from 'path';
-import { IAutoAttachInfo } from './environment';
 import { handoffToDeferredIpc } from './deferredHandoff';
+import { IAutoAttachInfo } from './environment';
 
 const sampleInfo: IAutoAttachInfo = {
   ipcAddress: 'unused',

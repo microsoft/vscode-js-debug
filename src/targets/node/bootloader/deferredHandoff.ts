@@ -5,13 +5,10 @@
 import { spawnSync } from 'child_process';
 import { IAutoAttachInfo } from './environment';
 
-export const enum DeferredHandoffExitCode {
-  Ok = 0,
-  Error = 1,
-  Unavailable = 2,
-}
+/** Exit code of the handoff process when nothing is listening on the pipe. */
+const unavailableExitCode = 2;
 
-export type DeferredHandoffResult =
+type DeferredHandoffResult =
   | { status: 'ok' }
   | { status: 'unavailable' }
   | { status: 'error'; stderr: string };
@@ -19,6 +16,30 @@ export type DeferredHandoffResult =
 /**
  * The bootloader must call inspector.open() synchronously, which will block
  * the event loop. Spawn the watchdog handoff in a new process to debug this.
+ *
+ * Minified code is given in spawnSync:
+ *
+ * const c: Socket = require('net').createConnection(process.env.NODE_INSPECTOR_IPC);
+ * setTimeout(() => {
+ *   console.error('timeout');
+ *   process.exit(1);
+ * }, 10000);
+ * c.on('error', err => {
+ *   // a stale socket (e.g. left by a closed VS Code window) or a removed pipe
+ *   if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT') {
+ *     process.exit(2);
+ *   }
+ *   console.error(err);
+ *   process.exit(1);
+ * });
+ * c.on('connect', () => {
+ *   c.write(process.env.NODE_INSPECTOR_INFO, 'utf-8');
+ *   c.write(Buffer.from([0]));
+ *   c.on('data', c => {
+ *     console.error('read byte', c[0]);
+ *     process.exit(c[0]);
+ *   });
+ * });
  */
 export function handoffToDeferredIpc(
   execPath: string,
@@ -41,7 +62,7 @@ export function handoffToDeferredIpc(
     },
   );
 
-  if (status === DeferredHandoffExitCode.Unavailable) {
+  if (status === unavailableExitCode) {
     return { status: 'unavailable' };
   }
 
