@@ -354,19 +354,22 @@ function getWorkspacePatterns(pkg: IWorkspacesPackageJson | undefined): string[]
  * package directories it matches. Only literal paths and a single trailing
  * `*` wildcard segment (e.g. `packages/*`) are supported, which covers the
  * overwhelming majority of real-world workspace configs; anything more
- * exotic (`**`, mid-pattern wildcards) is skipped rather than mishandled.
+ * exotic (`**`, mid-pattern wildcards) returns undefined so we don't narrow.
  */
-async function expandWorkspacePattern(workspaceRoot: string, pattern: string): Promise<string[]> {
+async function expandWorkspacePattern(
+  workspaceRoot: string,
+  pattern: string,
+): Promise<string[] | undefined> {
   const segments = pattern.split('/').filter(Boolean);
-  const wildcardIndex = segments.indexOf('*');
+  const wildcardIndex = segments.findIndex(s => s.includes('*'));
 
   if (wildcardIndex === -1) {
     const dir = path.join(workspaceRoot, ...segments);
     return (await existsInjected(fs, path.join(dir, 'package.json'))) ? [dir] : [];
   }
 
-  if (wildcardIndex !== segments.length - 1 || segments.includes('**')) {
-    return [];
+  if (wildcardIndex !== segments.length - 1 || segments[wildcardIndex] !== '*') {
+    return undefined;
   }
 
   const base = path.join(workspaceRoot, ...segments.slice(0, wildcardIndex));
@@ -445,10 +448,9 @@ async function collectWorkspaceDependencyDirs(
 /**
  * If the workspace folder is an npm/yarn workspaces root and the program
  * being debugged lives in one of its packages, narrows `outFiles` to that
- * package plus its workspace-local dependencies. Returns whether it
- * applied (successfully or not -- either way the caller should not fall
- * back to the widen-only logic once a workspaces root is found, since
- * scanning the whole monorepo is the exact problem being avoided).
+ * package plus its workspace-local dependencies. Returns whether it did.
+ * If the workspace packages can't be fully resolved, it leaves the default
+ * (whole folder) search in place rather than risk missing a dependency.
  */
 async function tryGuessWorkspaceOutFiles(
   fsUtils: LocalFsUtils,
@@ -462,7 +464,7 @@ async function tryGuessWorkspaceOutFiles(
   }
 
   const pkgDir = await nearestDirectoryWhere(
-    programLocation,
+    path.normalize(programLocation),
     async p =>
       !p.includes('node_modules') && (await fsUtils.exists(path.join(p, 'package.json')))
         ? p
@@ -473,28 +475,25 @@ async function tryGuessWorkspaceOutFiles(
     return false;
   }
 
-  const packageDirs = (
-    await Promise.all(patterns.map(pattern => expandWorkspacePattern(folder.uri.fsPath, pattern)))
-  ).flat();
+  const packageDirs: string[] = [];
+  for (const pattern of patterns) {
+    const dirs = await expandWorkspacePattern(folder.uri.fsPath, pattern);
+    if (!dirs) {
+      return false;
+    }
+    packageDirs.push(...dirs);
+  }
+
+  if (!packageDirs.includes(pkgDir)) {
+    return false;
+  }
 
   const dirs = await collectWorkspaceDependencyDirs(packageDirs, pkgDir);
-  const outFiles = [...baseDefaults.outFiles];
-  let any = false;
-  for (const dir of dirs) {
-    const rel = forceForwardSlashes(path.relative(folder.uri.fsPath, dir));
-    if (!rel.length || rel.startsWith('..')) {
-      continue;
-    }
-    outFiles.push(
-      `\${workspaceFolder}/${rel}/**/*.js`,
-      `!\${workspaceFolder}/${rel}/**/node_modules/**`,
-    );
-    any = true;
-  }
-
-  if (any) {
-    config.outFiles = outFiles;
-  }
+  const rels = dirs.map(dir => forceForwardSlashes(path.relative(folder.uri.fsPath, dir)));
+  config.outFiles = [
+    ...rels.map(rel => `\${workspaceFolder}/${rel}/**/*.(m|c|)js`),
+    '!**/node_modules/**',
+  ];
 
   return true;
 }

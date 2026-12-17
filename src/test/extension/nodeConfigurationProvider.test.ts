@@ -457,16 +457,37 @@ describe('NodeDebugConfigurationProvider', () => {
         type: DebugType.Node,
         name: '',
         request: 'launch',
+        program: '${workspaceFolder}/packages/a/index.js',
+      });
+
+      expect(result?.outFiles).to.deep.equal([
+        '${workspaceFolder}/packages/a/**/*.(m|c|)js',
+        '${workspaceFolder}/packages/b/**/*.(m|c|)js',
+        '!**/node_modules/**',
+      ]);
+    });
+
+    it('does not narrow when a workspaces pattern is not supported', async () => {
+      createFileTree(testFixturesDir, {
+        'package.json': JSON.stringify({ name: 'root', workspaces: ['packages/*', 'libs/**'] }),
+        packages: {
+          a: {
+            'index.js': '',
+            'package.json': JSON.stringify({ name: 'pkg-a' }),
+          },
+        },
+      });
+
+      const result = await provider.resolveDebugConfiguration(folder, {
+        type: DebugType.Node,
+        name: '',
+        request: 'launch',
         program: 'packages/a/index.js',
       });
 
       expect(result?.outFiles).to.deep.equal([
         '${workspaceFolder}/**/*.(m|c|)js',
         '!**/node_modules/**',
-        '${workspaceFolder}/packages/a/**/*.js',
-        '!${workspaceFolder}/packages/a/**/node_modules/**',
-        '${workspaceFolder}/packages/b/**/*.js',
-        '!${workspaceFolder}/packages/b/**/node_modules/**',
       ]);
     });
 
