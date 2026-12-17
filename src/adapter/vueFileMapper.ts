@@ -56,6 +56,12 @@ export interface IVueFileMapper {
    * Gets how we should handle the given source URL.
    */
   getVueHandling(sourceUrl: string): VueHandling;
+
+  /**
+   * String identifying the mapper's configuration. Mappers with the same
+   * fingerprint handle URLs the same way.
+   */
+  readonly configFingerprint: string;
 }
 
 /**
@@ -84,6 +90,13 @@ export class VueFileMapper implements IVueFileMapper {
 
     return basenameToPath;
   });
+
+  /**
+   * @inheritdoc
+   */
+  public get configFingerprint() {
+    return JSON.stringify([...this.files.explode()]);
+  }
 
   /**
    * @inheritdoc

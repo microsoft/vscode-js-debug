@@ -244,6 +244,7 @@ async function compileTs({
     ...packages,
     { entry: `${srcDir}/common/hash/hash.ts`, library: false },
     { entry: `${srcDir}/common/sourceMaps/renameWorker.ts`, library: false },
+    { entry: `${srcDir}/common/sourceMaps/fsWorker.ts`, library: false },
     { entry: `${srcDir}/targets/node/bootloader.ts`, library: false, target: 'node10' },
     { entry: `${srcDir}/targets/node/watchdog.ts`, library: false, target: 'node10' },
     {

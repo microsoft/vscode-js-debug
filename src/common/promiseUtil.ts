@@ -92,3 +92,33 @@ export function getDeferred<T>(): IDeferred<T> {
     hasSettled: () => settled,
   };
 }
+
+/**
+ * Wraps the async function such that at most `limit` calls are running at
+ * once; further calls are queued.
+ */
+export function limitConcurrency<A extends unknown[], R>(
+  limit: number,
+  fn: (...args: A) => Promise<R>,
+): (...args: A) => Promise<R> {
+  let running = 0;
+  const queue: (() => void)[] = [];
+  return async (...args) => {
+    if (running >= limit) {
+      await new Promise<void>(resolve => queue.push(resolve));
+    } else {
+      running++;
+    }
+
+    try {
+      return await fn(...args);
+    } finally {
+      const next = queue.shift();
+      if (next) {
+        next(); // hand our slot to the next caller
+      } else {
+        running--;
+      }
+    }
+  };
+}

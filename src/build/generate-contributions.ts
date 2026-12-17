@@ -76,6 +76,7 @@ export type DescribedAttribute<T> =
     docDefault?: string;
     enum?: Array<T>;
     enumDescriptions?: MappedReferenceString[];
+    restricted?: boolean;
     tags?: Tag[];
   };
 
@@ -352,6 +353,14 @@ const nodeBaseConfigurationAttributes: ConfigurationAttributes<INodeBaseConfigur
     type: 'boolean',
     description: refString('node.launch.autoAttachChildProcesses.description'),
     default: true,
+  },
+  autoAttachSmartPattern: {
+    type: 'array',
+    items: {
+      type: 'string',
+    },
+    markdownDescription: refString('node.launch.autoAttachSmartPattern.description'),
+    default: [],
   },
   env: {
     type: 'object',
@@ -811,6 +820,11 @@ const chromiumAttachConfigurationAttributes: ConfigurationAttributes<IChromeAtta
     default: 9229,
     tags: [Tag.Setup],
   },
+  userDataDir: {
+    type: 'string',
+    markdownDescription: refString('browser.attach.userDataDir.description'),
+    default: undefined,
+  },
   restart: {
     type: 'boolean',
     markdownDescription: refString('browser.restart'),
@@ -1239,6 +1253,7 @@ const configurationSchema: ConfigurationAttributes<IConfigurationTypes> = {
     type: 'object',
     description: refString('configuration.terminalOptions'),
     default: {},
+    restricted: true,
     properties: nodeTerminalConfiguration.configurationAttributes as { [key: string]: JSONSchema6 },
   },
   [Configuration.AutoServerTunnelOpen]: {
@@ -1746,7 +1761,7 @@ const menus: Menus = {
     {
       command: Commands.PrettyPrint,
       group: 'navigation',
-      when: ContextKey.CanPrettyPrint,
+      when: `resource in ${ContextKey.CanPrettyPrint}`,
     },
   ],
 };

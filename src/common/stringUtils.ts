@@ -6,7 +6,10 @@ import { IPosition } from './positions';
 
 export function trimEnd(text: string, maxLength: number) {
   if (text.length <= maxLength) return text;
-  return text.substr(0, maxLength - 1) + '…';
+  let end = maxLength - 1;
+  const lastPoint = text.codePointAt(end - 1);
+  if (lastPoint && lastPoint >= 0x10000) --end;
+  return text.substr(0, end) + '…';
 }
 
 export function trimMiddle(text: string, maxLength: number) {
@@ -76,7 +79,7 @@ export class PositionToOffset {
    */
   public convert(position: IPosition) {
     const base0 = position.base0;
-    if (base0.lineNumber > this.lines.length) {
+    if (base0.lineNumber >= this.lines.length) {
       return this.source.length;
     }
 

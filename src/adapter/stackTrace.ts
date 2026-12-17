@@ -12,6 +12,7 @@ import Dap from '../dap/api';
 import { asyncScopesNotAvailable } from '../dap/errors';
 import { ProtocolError } from '../dap/protocolError';
 import { WasmScope } from './dwarf/wasmSymbolProvider';
+import { returnValueStr } from './evaluator';
 import { PreviewContextType } from './objectPreview/contexts';
 import { StepDirection } from './pause';
 import { shouldStepOverStackFrame, StackFrameStepOverReason } from './smartStepping';
@@ -639,6 +640,7 @@ export class StackFrame implements IStackFrameElement {
       stackFrame: this,
       callFrameId: scope.callFrameId,
       scopeNumber,
+      isObjectBased: ['global', 'with'].includes(scope.chain[scopeNumber].type),
     };
 
     const extraProperties: IExtraProperty[] = [];
@@ -647,6 +649,7 @@ export class StackFrame implements IStackFrameElement {
       if (scope.returnValue) {
         extraProperties.push({
           name: l10n.t('Return value'),
+          accessor: returnValueStr,
           value: scope.returnValue,
         });
       }

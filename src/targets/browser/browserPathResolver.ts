@@ -14,7 +14,6 @@ import {
   properRelative,
   properResolve,
 } from '../../common/pathUtils';
-import { SourceMap } from '../../common/sourceMaps/sourceMap';
 import {
   defaultPathMappingResolver,
   getComputedSourceRoot,
@@ -49,6 +48,14 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     logger: ILogger,
   ) {
     super(options, logger);
+  }
+
+  /**
+   * Resolution also depends on the configuration of the Vue file mapper.
+   * @override
+   */
+  public override get resolutionFingerprint(): string | undefined {
+    return `${super.resolutionFingerprint}:${this.vueMapper.configFingerprint}`;
   }
 
   /** @override */
@@ -164,7 +171,7 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     }
   }
 
-  private async sourceMapSourceToAbsolute(url: string, map: SourceMap) {
+  private async sourceMapSourceToAbsolute(url: string, map: Required<IUrlResolution>['map']) {
     if (!this.shouldResolveSourceMap(map.metadata)) {
       return undefined;
     }
@@ -198,7 +205,7 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
       );
       if (
         this.options.clientID === 'visualstudio'
-        && fullSourceEntry.startsWith('webpack:///')
+        && fullSourceEntry.startsWith('webpack://')
         && !(await this.fsUtils.exists(mappedFullSourceEntry))
         && (await this.fsUtils.exists(clientAppPath))
       ) {
@@ -211,6 +218,8 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     if (utils.isFileUrl(url)) {
       return utils.fileUrlToAbsolutePath(url);
     }
+
+    url = utils.decodeSourceMapSource(url);
 
     if (!path.isAbsolute(url)) {
       return properResolve(

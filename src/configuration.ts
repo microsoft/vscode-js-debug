@@ -309,9 +309,17 @@ export interface INodeBaseConfiguration extends IBaseConfiguration, IConfigurati
   remoteRoot: string | null;
 
   /**
-   * Attach debugger to new child processes automatically.
+   * Attach debugger to new child processes and worker threads automatically.
    */
   autoAttachChildProcesses: boolean;
+
+  /**
+   * Glob patterns of the scripts to debug when `autoAttachChildProcesses` is
+   * on, like the `debug.javascript.autoAttachSmartPattern` setting. If empty,
+   * every process is debugged.
+   * @see https://github.com/microsoft/vscode-js-debug/issues/1246
+   */
+  autoAttachSmartPattern: ReadonlyArray<string>;
 
   /**
    * A list of patterns at which to manually insert entrypoint breakpoints.
@@ -693,6 +701,13 @@ export interface IChromiumAttachConfiguration extends IChromiumBaseConfiguration
   port: number;
 
   /**
+   * User data directory of the browser to attach to, used to connect when remote debugging
+   * was turned on via chrome://inspect/#remote-debugging or edge://inspect/#remote-debugging.
+   * Only needed when the browser uses a non-default user data directory.
+   */
+  userDataDir?: string;
+
+  /**
    * Whether to restart whe attachment is lost.
    */
   restart: boolean;
@@ -897,6 +912,7 @@ const nodeBaseDefaults: INodeBaseConfiguration = {
   remoteRoot: null,
   resolveSourceMapLocations: ['**', '!**/node_modules/**'],
   autoAttachChildProcesses: true,
+  autoAttachSmartPattern: [],
   runtimeSourcemapPausePatterns: [],
   skipFiles: [`${nodeInternalsToken}/**`],
 };
@@ -1195,6 +1211,11 @@ export function removeOptionalWorkspaceFolderUsages<T extends AnyLaunchConfigura
 
   if ('webRoot' in cast && cast.webRoot?.includes(token)) {
     cast.webRoot = '/';
+  }
+
+  // e.g. a user-level `debug.javascript.terminalOptions` used in an empty window, microsoft/vscode#195478
+  if ('envFile' in cast && cast.envFile?.includes(token)) {
+    cast.envFile = null;
   }
 
   return cast as T;

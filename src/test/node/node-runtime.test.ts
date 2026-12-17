@@ -54,6 +54,35 @@ describe('node runtime', () => {
   }
 
   describe('skipFiles', () => {
+    itIntegrates('honors an explicit pause in skipped code', async ({ r }) => {
+      createFileTree(testFixturesDir, {
+        'skipped.js': ['setInterval(() => {}, 10);', 'console.log("ready");'],
+      });
+      const handle = await r.runScript('skipped.js', {
+        smartStep: true,
+        skipFiles: ['<node_internals>/**', '**/skipped.js'],
+      });
+      const ready = handle.dap.once('output', event => event.output.includes('ready'));
+      await handle.load();
+      await ready;
+
+      const { threads } = await handle.dap.threads({});
+      const threadId = threads[0].id;
+      const stopped = handle.dap.once('stopped');
+      await handle.dap.pause({ threadId });
+      expect((await stopped).reason).to.equal('pause');
+
+      const { stackFrames } = await handle.dap.stackTrace({ threadId });
+      expect(stackFrames).to.not.be.empty;
+      const evaluated = await handle.dap.evaluate({
+        expression: '1 + 1',
+        frameId: stackFrames[0].id,
+        context: 'watch',
+      });
+      expect(evaluated.result).to.equal('2');
+      await handle.dap.continue({ threadId });
+    });
+
     itIntegrates('skipFiles skip node internals', async ({ r }) => {
       await r.initialize;
       const cwd = join(testWorkspace, 'simpleNode');
@@ -114,6 +143,56 @@ describe('node runtime', () => {
     handle.load();
     await waitForPause(handle);
     handle.assertLog({ substring: true });
+  });
+
+  describe('WebAssembly pause handler', () => {
+    const script = (delay: number) => [
+      'const vm = require("vm");',
+      'const context = vm.createContext({});',
+      'const isWrapped = fn => !String(fn).includes("[native code]");',
+      'console.log("ready");',
+      'setTimeout(() => {',
+      '  const inMain = isWrapped(WebAssembly.instantiate);',
+      '  const inVm = isWrapped(vm.runInContext("WebAssembly.instantiate", context));',
+      '  console.log(inMain, inVm);',
+      `}, ${delay});`,
+    ];
+
+    const expectOnlyMainWrapped = async (handle: NodeTestHandle) => {
+      const { threadId } = await handle.dap.once('stopped');
+      const { stackFrames } = await handle.dap.stackTrace({ threadId: threadId! });
+      const evaluated = await handle.dap.evaluate({
+        expression: 'inMain && !inVm',
+        frameId: stackFrames[0].id,
+        context: 'watch',
+      });
+      expect(evaluated.result).to.equal('true');
+      await handle.dap.continue({ threadId: threadId! });
+    };
+
+    itIntegrates('is not installed in vm contexts created later', async ({ r }) => {
+      createFileTree(testFixturesDir, { 'test.js': script(500) });
+      const handle = await r.runScript('test.js');
+      await handle.dap.setBreakpoints({
+        source: { path: join(testFixturesDir, 'test.js') },
+        breakpoints: [{ line: 8 }],
+      });
+      handle.load();
+      await expectOnlyMainWrapped(handle);
+    });
+
+    itIntegrates('is not installed in existing vm contexts', async ({ r }) => {
+      createFileTree(testFixturesDir, { 'test.js': script(2000) });
+      const handle = await r.runScript('test.js');
+      const ready = handle.dap.once('output', event => event.output.includes('ready'));
+      handle.load();
+      await ready;
+      await handle.dap.setBreakpoints({
+        source: { path: join(testFixturesDir, 'test.js') },
+        breakpoints: [{ line: 8 }],
+      });
+      await expectOnlyMainWrapped(handle);
+    });
   });
 
   itIntegrates('chakracore string value', async ({ r }) => {
@@ -186,6 +265,43 @@ describe('node runtime', () => {
 
       await waitForPause(worker);
       handle.assertLog({ substring: true });
+    });
+
+    itIntegrates('does not debug worker threads if auto attach off', async ({ r }) => {
+      createFileTree(testFixturesDir, {
+        'test.js': [
+          'const { Worker } = require("worker_threads");',
+          'const path = require("path");',
+          'const worker = new Worker(path.join(__dir'
+          + 'name, "worker.js"), { execArgv: ["--inspect-brk=0"] });',
+          'worker.on("message", message => console.log(message));',
+        ],
+        'worker.js': [
+          'const { parentPort } = require("worker_threads");',
+          'debugger;',
+          'parentPort.postMessage("worker finished");',
+        ],
+      });
+
+      let sessions = 0;
+      r.onSessionCreated(() => sessions++);
+      const handle = await r.runScript('test.js', {
+        autoAttachChildProcesses: false,
+        runtimeArgs: ['--inspect-brk=0'],
+      });
+      const finished = handle.dap.once('output', event => event.output.includes('worker finished'));
+      const terminated = handle.dap.once('terminated');
+      const stopped = handle.dap.once('stopped');
+
+      await handle.load();
+      const threadId = (await stopped).threadId;
+      if (threadId === undefined) {
+        throw new Error('Expected the main thread to stop on entry');
+      }
+      await handle.dap.continue({ threadId });
+      await finished;
+      await terminated;
+      expect(sessions).to.equal(1);
     });
   }
 
@@ -499,6 +615,29 @@ describe('node runtime', () => {
 
     itIntegrates('does not debug if auto attach off', async ({ r }) => {
       const handle = await r.runScript('test.js', { autoAttachChildProcesses: false });
+      handle.load();
+
+      const result = await Promise.race([
+        r.worker(),
+        new Promise(r => setTimeout(() => r('ok'), 1000)),
+      ]);
+
+      expect(result).to.equal('ok');
+    });
+
+    itIntegrates('debugs children matching autoAttachSmartPattern', async ({ r }) => {
+      const handle = await r.runScript('test.js', {
+        autoAttachSmartPattern: ['**/test.js', '**/child.js'],
+      });
+      handle.load();
+
+      const worker = await r.worker();
+      worker.load();
+      await worker.dap.once('stopped');
+    });
+
+    itIntegrates('does not debug children outside autoAttachSmartPattern', async ({ r }) => {
+      const handle = await r.runScript('test.js', { autoAttachSmartPattern: ['**/test.js'] });
       handle.load();
 
       const result = await Promise.race([

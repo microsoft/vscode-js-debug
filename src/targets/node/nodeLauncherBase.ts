@@ -301,6 +301,12 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
     const baseEnv = this.getConfiguredEnvironment(params);
     const bootloader = await this.bootloaderFile(params.cwd, binary);
 
+    // Like the `debug.javascript.autoAttachSmartPattern` setting, only attach
+    // to processes whose script matches one of the configured patterns.
+    const smartPatterns = params.autoAttachChildProcesses && params.autoAttachSmartPattern?.length
+      ? params.autoAttachSmartPattern.map(forceForwardSlashes)
+      : undefined;
+
     const bootloaderInfo: IBootloaderInfo = {
       inspectorIpc: serverAddress,
       deferredMode: false,
@@ -314,7 +320,8 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
       verbose: params.trace === true || (typeof params.trace === 'object' && params.trace.stdio)
         ? true
         : undefined,
-      autoAttachMode: AutoAttachMode.Always,
+      autoAttachMode: smartPatterns ? AutoAttachMode.Smart : AutoAttachMode.Always,
+      aaPatterns: smartPatterns,
       mandatePortTracking: this.portLeaseTracker.isMandated ? true : undefined,
       ...additionalOptions,
     };
@@ -430,6 +437,26 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
   ) {
     cdp.NodeWorker.on('attachedToWorker', evt => {
       const transport = new WorkerTransport(evt.sessionId, cdp);
+      const connection = new Connection(transport, parent.logger, telemetryReporter);
+      if (!parent.launchConfig.autoAttachChildProcesses) {
+        const workerCdp = connection.rootSession();
+        void (async () => {
+          try {
+            await workerCdp.Runtime.runIfWaitingForDebugger({});
+          } finally {
+            await cdp.NodeWorker.detach({ sessionId: evt.sessionId });
+          }
+        })().catch(error => {
+          connection.close();
+          parent.logger.error(
+            LogTag.RuntimeTarget,
+            'Failed to release worker while child process auto attach is disabled',
+            error,
+          );
+        });
+        return;
+      }
+
       const target = new NodeWorkerTarget(
         parent.launchConfig,
         {
@@ -443,7 +470,7 @@ export abstract class NodeLauncherBase<T extends AnyNodeConfiguration> implement
         },
         parent,
         parent.targetOrigin(),
-        new Connection(transport, parent.logger, telemetryReporter).rootSession(),
+        connection.rootSession(),
         parent.logger,
       );
 
