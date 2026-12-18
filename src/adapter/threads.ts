@@ -1054,8 +1054,14 @@ export class Thread implements IVariableStoreLocationProvider {
     // https://github.com/nodejs/node/blob/9cbf6af5b5ace0cc53c1a1da3234aeca02522ec6/src/node_contextify.cc#L913
     // And Deno uses `debugCommand:
     // https://github.com/denoland/deno/blob/2703996dea73c496d79fcedf165886a1659622d1/core/inspector.rs#L571
+    // V8 reports `ambiguous` when `Break on start` collides with an entrypoint
+    // breakpoint on the first statement (#2338).
     const isInspectBrk = (event.reason as string) === 'Break on start'
-      || event.reason === 'debugCommand';
+      || event.reason === 'debugCommand'
+      || (event.reason === 'ambiguous'
+        && !this._expectedPauseReason
+        && hitBreakpoints.length > 0
+        && hitBreakpoints.every(id => this._breakpointManager.isEntrypointCdpBreak(id)));
     const location = event.callFrames[0]?.location as Cdp.Debugger.Location | undefined;
     const scriptId = (event.data as IInstrumentationPauseAuxData)?.scriptId || location?.scriptId;
     const isWasmBreak = scriptId

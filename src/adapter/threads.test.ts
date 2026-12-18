@@ -249,7 +249,7 @@ describe('Thread interrupted steps', () => {
     this: { type: 'undefined' },
   });
 
-  async function setup(breakLocationCount = 2) {
+  async function setup(breakLocationCount = 2, continueOnAttach = false) {
     const transport = new NullTransport();
     const connection = new Connection(transport, Logger.null, new NullTelemetryReporter());
     const stopped: Dap.StoppedEventParams[] = [];
@@ -260,7 +260,7 @@ describe('Thread interrupted steps', () => {
         stopped.push(params);
       },
     });
-    const config = { ...edgeLaunchConfigDefaults, sourceMaps: false };
+    const config = { ...edgeLaunchConfigDefaults, sourceMaps: false, continueOnAttach };
     const container = new SourceContainer(
       dap,
       upcastPartial({}),
@@ -292,6 +292,7 @@ describe('Thread interrupted steps', () => {
       config,
       upcastPartial<BreakpointManager>({
         isEntrypointBreak: ids => ids.includes('entry'),
+        isEntrypointCdpBreak: id => id === 'entry',
         disableEntrypointBreaks: async () => undefined,
         shouldPauseAt: async (_event, ids) => !ids.length,
         registerBreakpointsHit: stub(),
@@ -323,10 +324,14 @@ describe('Thread interrupted steps', () => {
       queueMicrotask(() => transport.injectMessage({ id: request.id!, result }));
     });
     const takeSent = () => sent.splice(0).map(m => m.method);
-    const pause = (hitBreakpoints: string[], callFrames: Cdp.Debugger.CallFrame[]) =>
+    const pause = (
+      hitBreakpoints: string[],
+      callFrames: Cdp.Debugger.CallFrame[],
+      reason: Cdp.Debugger.PausedEvent['reason'] = 'other',
+    ) =>
       (
         thread as unknown as { _onPaused(event: Cdp.Debugger.PausedEvent): Promise<void> }
-      )._onPaused({ reason: 'other', hitBreakpoints, callFrames });
+      )._onPaused({ reason, hitBreakpoints, callFrames });
 
     return { thread, stopped, pause, takeSent, logger, close: () => connection.close() };
   }
@@ -387,6 +392,36 @@ describe('Thread interrupted steps', () => {
         'Skipping step recovery: too many break locations in frame',
       ),
     ).to.be.true;
+
+    close();
+  });
+
+  it('pauses on ambiguous Break on start colliding with an entrypoint breakpoint', async () => {
+    const { pause, takeSent, stopped, close } = await setup();
+
+    await pause(['entry'], [frame('main', 1)], 'ambiguous');
+    expect(takeSent()).to.not.include('Debugger.resume');
+    expect(stopped.map(s => s.reason)).to.deep.equal(['pause']);
+
+    close();
+  });
+
+  it('resumes on ambiguous Break on start with entrypoint breakpoint when continueOnAttach is set', async () => {
+    const { pause, takeSent, stopped, close } = await setup(2, true);
+
+    await pause(['entry'], [frame('main', 1)], 'ambiguous');
+    expect(takeSent()).to.deep.equal(['Debugger.resume']);
+    expect(stopped).to.be.empty;
+
+    close();
+  });
+
+  it('resumes on ambiguous entrypoint breakpoint during an active step', async () => {
+    const { pause, takeSent, stopped, close } = await stepOverInMain();
+
+    await pause(['entry'], [frame('mod', 0), frame('main', 1), frame('entry', 1)], 'ambiguous');
+    expect(takeSent()).to.include('Debugger.resume');
+    expect(stopped).to.be.empty;
 
     close();
   });
