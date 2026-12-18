@@ -6,6 +6,7 @@ import { promises as dns } from 'dns';
 import { SinonStub, stub } from 'sinon';
 import {
   absolutePathToFileUrl,
+  completeUrlEscapingRoot,
   createTargetFilter,
   fileUrlToAbsolutePath,
   getNormalizedBinaryName,
@@ -333,6 +334,19 @@ describe('urlUtils', () => {
       );
       resetPlatform();
     });
+  });
+
+  it('completeUrlEscapingRoot', () => {
+    const base = 'http://localhost:8080/js/app.js.map';
+    expect(
+      ['../../baz/qux.js', '/src/index.ts', '//cdn.example.com/src/index.ts'].map(r =>
+        completeUrlEscapingRoot(base, r)
+      ),
+    ).to.deep.equal([
+      'http://localhost:8080/js/../../baz/qux.js',
+      'http://localhost:8080/src/index.ts',
+      'http://cdn.example.com/src/index.ts',
+    ]);
   });
 
   it('getNormalizedBinaryName', () => {
