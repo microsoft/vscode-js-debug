@@ -148,3 +148,13 @@ export function getPickerEntry(leaf: IProcess) {
   const { port } = analyseArguments(leaf.args);
   return port || NODE_PROCESS_PATTERN.test(executableName) ? { executableName, port } : undefined;
 }
+
+const NODE_MODULES_SCRIPT_PATTERN = /^\s*(?:-\S+\s+)*(?:"[^"]*|\S*)\bnode_modules[\\/]/;
+
+/**
+ * Gets whether the process runs a script from node_modules, such as a tool
+ * like nodemon, rather than the user's own code.
+ */
+export function isNodeModulesScript(args: string) {
+  return NODE_MODULES_SCRIPT_PATTERN.test(args);
+}

@@ -15,13 +15,14 @@ import {
   nodeAttachConfigDefaults,
   ResolvingNodeAttachConfiguration,
 } from '../configuration';
-import { getPickerEntry, processTree } from './processTree/processTree';
+import { getPickerEntry, isNodeModulesScript, processTree } from './processTree/processTree';
 
 const INSPECTOR_PORT_DEFAULT = 9229;
 
 interface IProcessItem extends vscode.QuickPickItem {
   pidAndPort: string; // picker result
   sortKey: number;
+  inNodeModules: boolean;
 }
 
 /**
@@ -169,12 +170,18 @@ async function listProcesses(): Promise<IProcessItem | undefined> {
         description: leaf.args,
         pidAndPort: encodePidAndPort(leaf.pid, port),
         sortKey: leaf.date ? leaf.date : seq++,
+        inNodeModules: isNodeModulesScript(leaf.args),
         detail: port
           ? l10n.t('process id: {0}, debug port: {1} ({2})', leaf.pid, port, 'SIGUSR1')
           : l10n.t('process id: {0} ({1})', leaf.pid, 'SIGUSR1'),
       };
 
-      const index = acc.findIndex(item => item.sortKey < newItem.sortKey);
+      // Newest first, with scripts from node_modules (e.g. nodemon) after the user's own processes
+      const index = acc.findIndex(item =>
+        item.inNodeModules === newItem.inNodeModules
+          ? item.sortKey < newItem.sortKey
+          : item.inNodeModules
+      );
       acc.splice(index === -1 ? acc.length : index, 0, newItem);
       quickPick.items = acc;
       return acc;
