@@ -15,7 +15,7 @@ import { ILogger, LogTag } from '../../common/logging';
 import { fixDriveLetterAndSlashes } from '../../common/pathUtils';
 import { delay } from '../../common/promiseUtil';
 import { parseSource } from '../../common/sourceCodeManipulations';
-import { absolutePathToFileUrl, urlToRegex } from '../../common/urlUtils';
+import { absolutePathToFileUrl, getNormalizedBinaryName, urlToRegex } from '../../common/urlUtils';
 import { AnyLaunchConfiguration, INodeLaunchConfiguration } from '../../configuration';
 import { VSCodeApi } from '../../ioc-extras';
 import { fixInspectFlags } from '../../ui/configurationUtils';
@@ -108,7 +108,10 @@ export class NodeLauncher extends NodeLauncherBase<INodeLaunchConfiguration> {
    */
   protected async launchProgram(runData: IRunData<INodeLaunchConfiguration>): Promise<void> {
     if (runData.params.program) {
-      runData.params.program = await this.tryGetCompiledFile(runData.params.program);
+      runData.params.program = await this.tryGetCompiledFile(
+        runData.params.program,
+        runData.params,
+      );
     }
 
     this.attachSimplePort = await this.getSimpleAttachPortIfAny(runData.params);
@@ -324,11 +327,14 @@ export class NodeLauncher extends NodeLauncherBase<INodeLaunchConfiguration> {
    * we can find it. Otherwise we fall back to evaluating it directly.
    * @see https://github.com/microsoft/vscode-js-debug/issues/291
    */
-  private async tryGetCompiledFile(targetProgram: string) {
+  private async tryGetCompiledFile(
+    targetProgram: string,
+    params: Pick<INodeLaunchConfiguration, 'runtimeExecutable' | 'runtimeArgs'>,
+  ) {
     targetProgram = fixDriveLetterAndSlashes(targetProgram);
 
     const ext = extname(targetProgram);
-    if (!ext || ext === '.js') {
+    if (!ext || ext === '.js' || !shouldResolveCompiledEntrypoint(params)) {
       return targetProgram;
     }
 
@@ -359,4 +365,37 @@ export class NodeLauncher extends NodeLauncherBase<INodeLaunchConfiguration> {
 
     return entry.compiledPath;
   }
+}
+
+const directTsRuntimeArgs: ReadonlySet<string> = new Set([
+  '--experimental-strip-types',
+  '--experimental-transform-types',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--require',
+  '-r',
+]);
+
+/**
+ * Returns whether `program` should be mapped to a compiled `.js` entrypoint.
+ * Skips mapping when the launch configuration explicitly specifies a custom
+ * runtime (e.g. `tsx`, `ts-node`, `bun`, `deno`) or Node flags/loaders that
+ * execute non-JS entrypoints directly (#2307).
+ */
+export function shouldResolveCompiledEntrypoint(
+  params: Pick<INodeLaunchConfiguration, 'runtimeExecutable' | 'runtimeArgs'>,
+): boolean {
+  if (params.runtimeExecutable && getNormalizedBinaryName(params.runtimeExecutable) !== 'node') {
+    return false;
+  }
+
+  for (const arg of params.runtimeArgs ?? []) {
+    const flag = arg.split('=', 1)[0];
+    if (directTsRuntimeArgs.has(flag)) {
+      return false;
+    }
+  }
+
+  return true;
 }
