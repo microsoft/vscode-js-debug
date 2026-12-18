@@ -461,6 +461,12 @@ export class StackFrame implements IStackFrameElement {
     return this._scope ? this._scope.callFrameId : undefined;
   }
 
+  /** Updates the return value after it was changed with `Debugger.setReturnValue`. */
+  public updateReturnValue(value: Cdp.Runtime.RemoteObject) {
+    (this.callFrame as Cdp.Debugger.CallFrame).returnValue = value;
+    this._thread.setReturnedValue(value);
+  }
+
   /** @inheritdoc */
   async scopes(): Promise<Dap.ScopesResult> {
     const currentScope = this._scope;

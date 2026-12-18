@@ -272,6 +272,10 @@ describe('NodeBinary', () => {
       v: '12.8.0',
       c: { [Capability.UseInspectPublishUid]: true, [Capability.UseSpacesInRequirePath]: true },
     },
+    { v: '22.17.0', c: { [Capability.UseTypeScriptNatively]: false } },
+    { v: '22.18.0', c: { [Capability.UseTypeScriptNatively]: true } },
+    { v: '23.5.0', c: { [Capability.UseTypeScriptNatively]: false } },
+    { v: '23.6.0', c: { [Capability.UseTypeScriptNatively]: true } },
   ];
 
   for (const { v, c } of matrix) {
