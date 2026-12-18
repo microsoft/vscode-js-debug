@@ -11,7 +11,9 @@ describe('NodeLauncher shouldResolveCompiledEntrypoint', () => {
       .true;
     expect(
       shouldResolveCompiledEntrypoint({
-        runtimeExecutable: 'C:\\Program Files\\nodejs\\node.exe',
+        runtimeExecutable: process.platform === 'win32'
+          ? 'C:\\Program Files\\nodejs\\node.exe'
+          : '/usr/local/bin/node',
         runtimeArgs: ['--nolazy'],
       }),
     ).to.be.true;
