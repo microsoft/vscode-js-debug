@@ -12,6 +12,8 @@ import { EnvironmentVars } from '../../common/environmentVars';
 import { LocalFsUtils } from '../../common/fsUtils';
 import { upcastPartial } from '../../common/objUtils';
 import { INodeLaunchConfiguration } from '../../configuration';
+import { nvmNotFound, nvmVersionNotFound } from '../../dap/errors';
+import { ProtocolError } from '../../dap/protocolError';
 import { NodeConfigurationResolver } from '../../ui/configuration/nodeDebugConfigurationResolver';
 import { createFileTree } from '../createFileTree';
 import { testFixturesDir } from '../test';
@@ -218,6 +220,29 @@ describe('NodeDebugConfigurationProvider', () => {
         PATH: '/my/node/location:/usr/bin',
       },
     });
+  });
+
+  it('falls back to the default node only when no version manager is installed', async () => {
+    createFileTree(testFixturesDir, { 'hello.js': '' });
+    const config = {
+      type: DebugType.Node,
+      name: '',
+      request: 'launch',
+      program: 'hello.js',
+      runtimeVersion: '3.1.4',
+      env: { PATH: '/usr/bin' },
+    };
+
+    nvmResolver.resolveNvmVersionPath.rejects(new ProtocolError(nvmNotFound()));
+    expect(await provider.resolveDebugConfiguration(folder, { ...config })).to.containSubset({
+      runtimeExecutable: 'node',
+      env: { PATH: '/usr/bin' },
+    });
+
+    nvmResolver.resolveNvmVersionPath.rejects(
+      new ProtocolError(nvmVersionNotFound('3.1.4', 'nvm')),
+    );
+    expect(await provider.resolveDebugConfiguration(folder, { ...config })).to.be.undefined;
   });
 
   describe('inspect flags', () => {
