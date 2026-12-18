@@ -4,6 +4,7 @@ This changelog records changes to stable releases since 1.50.2. "TBA" changes he
 
 ## Unreleased
 
+- feat: record performance traces of browsers with `Debug: Take Performance Profile`, like the devtools Performance panel. This is the default profile type where it's supported, and the trace opens in the [profile visualizer](https://github.com/microsoft/vscode-js-profile-visualizer).
 - fix: only show the pretty print editor action in JavaScript editors ([vscode#242057](https://github.com/microsoft/vscode/issues/242057))
 
 ## 1.151 (December 2026)

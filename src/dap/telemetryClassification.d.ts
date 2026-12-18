@@ -190,6 +190,11 @@ interface IDAPOperationClassification {
     classification: 'CallstackOrException';
     purpose: 'PerformanceAndHealth';
   };
+  'getsupportedprofilers': { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth' };
+  '!getsupportedprofilers.errors': {
+    classification: 'CallstackOrException';
+    purpose: 'PerformanceAndHealth';
+  };
   'launchvscode': { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth' };
   '!launchvscode.errors': {
     classification: 'CallstackOrException';

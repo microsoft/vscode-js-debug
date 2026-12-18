@@ -7,11 +7,12 @@ import { inject, injectable, multiInject } from 'inversify';
 import { homedir } from 'os';
 import { basename, join } from 'path';
 import * as vscode from 'vscode';
+import { gunzipSync } from 'zlib';
 import { getDefaultProfileName, ProfilerFactory } from '../../adapter/profiling';
 import { iteratorFirst } from '../../common/arrayUtils';
 import { Commands, ContextKey, setContextKey } from '../../common/contributionUtils';
 import { DisposableList, IDisposable } from '../../common/disposable';
-import { moveFile } from '../../common/fsUtils';
+import { existsInjected, moveFile } from '../../common/fsUtils';
 import { AnyLaunchConfiguration } from '../../configuration';
 import Dap from '../../dap/api';
 import { FS, FsPromises, SessionSubStates } from '../../ioc-extras';
@@ -23,6 +24,17 @@ import { UiProfileSession } from './uiProfileSession';
 const isProfileCandidate = (session: vscode.DebugSession) =>
   '__pendingTargetId' in session.configuration;
 
+const gzipExtension = '.gz';
+
+/**
+ * Gets whether the extension is installed and contributes the custom editor.
+ */
+const hasCustomEditor = (extensionId: string, viewType: string) => {
+  const editors: { viewType?: string }[] | undefined = vscode.extensions.getExtension(extensionId)
+    ?.packageJSON?.contributes?.customEditors;
+  return !!editors?.some(e => e.viewType === viewType);
+};
+
 /**
  * Arguments provided in the `startProfile` command.
  */
@@ -33,8 +45,9 @@ export interface IStartProfileArguments {
    */
   sessionId?: string;
   /**
-   * Type of profile to take. One of the "IProfiler.type" types. Currently,
-   * only 'cpu' is available. If not provided, the user will be asked to pick.
+   * Type of profile to take. One of the "IProfiler.type" types: 'cpu',
+   * 'heap', 'memory', or 'trace' (browser targets only). If not provided, the
+   * user will be asked to pick.
    */
   type?: string;
   /**
@@ -60,12 +73,14 @@ export interface IStartProfileArguments {
  */
 export interface IProfileCallbackArguments {
   /**
-   * String contents of the profile.
+   * String contents of the profile. Gzipped profiles, such as performance
+   * traces, are decompressed.
    */
   contents: string;
 
   /**
-   * Suggested file name of the profile.
+   * Suggested file name of the profile. For gzipped profiles, this omits
+   * the `.gz` extension, matching the decompressed contents.
    */
   basename: string;
 }
@@ -73,7 +88,8 @@ export interface IProfileCallbackArguments {
 @injectable()
 export class UiProfileManager implements IDisposable {
   private statusBarItem?: vscode.StatusBarItem;
-  private lastChosenType: string | undefined;
+  /** Last chosen profile type, keyed by the set of types that were offered. */
+  private readonly lastChosenType = new Map<string, string>();
   private lastChosenTermination: string | undefined;
   private readonly activeSessions = new Map<string, /* debug session id */ UiProfileSession>();
   private readonly disposables = new DisposableList();
@@ -220,11 +236,19 @@ export class UiProfileManager implements IDisposable {
     session: vscode.DebugSession,
     sourceFile: string,
   ) {
+    const { impl } = uiSession;
+    if (!(await existsInjected(this.fs, sourceFile))) {
+      return; // saving the profile failed, which the adapter reports
+    }
+
     if (onCompleteCommand) {
+      const gzipped = impl.extension.endsWith(gzipExtension);
+      const contents = await this.fs.readFile(sourceFile);
       return Promise.all([
         vscode.commands.executeCommand(onCompleteCommand, {
-          contents: await this.fs.readFile(sourceFile, 'utf-8'),
-          basename: basename(sourceFile) + uiSession.impl.extension,
+          contents: (gzipped ? gunzipSync(contents) : contents).toString('utf-8'),
+          basename: basename(sourceFile)
+            + (gzipped ? impl.extension.slice(0, -gzipExtension.length) : impl.extension),
         } as IProfileCallbackArguments),
         this.fs.unlink(sourceFile),
       ]);
@@ -234,13 +258,26 @@ export class UiProfileManager implements IDisposable {
       ?? vscode.workspace.workspaceFolders?.[0].uri.fsPath
       ?? homedir();
 
-    const filename = getDefaultProfileName() + uiSession.impl.extension;
+    const filename = impl.getFilename?.() ?? getDefaultProfileName() + impl.extension;
     // todo: open as untitled, see: https://github.com/microsoft/vscode/issues/93441
     const fileUri = vscode.Uri.file(join(directory, filename));
     await moveFile(this.fs, sourceFile, fileUri.fsPath);
 
+    if (impl.editable) {
+      const viewType = impl.preferredEditors?.find(e => hasCustomEditor(e.extensionId, e.viewType))
+        ?.viewType;
+      if (viewType) {
+        try {
+          await vscode.commands.executeCommand('vscode.openWith', fileUri, viewType);
+          return;
+        } catch {
+          // fall back to the default editor
+        }
+      }
+    }
+
     await vscode.commands.executeCommand(
-      uiSession.impl.editable ? 'vscode.open' : 'revealInExplorer',
+      impl.editable ? 'vscode.open' : 'revealInExplorer',
       fileUri,
     );
   }
@@ -323,21 +360,42 @@ export class UiProfileManager implements IDisposable {
    * Picks the profiler type to run in the session.
    */
   private async pickType(session: vscode.DebugSession, suggestedType?: string) {
-    const params = session.configuration as AnyLaunchConfiguration;
+    const supported = await this.getSupportedTypes(session);
     if (suggestedType) {
-      return ProfilerFactory.ctors.find(t => t.type === suggestedType && t.canApplyTo(params));
+      return supported.find(t => t.type === suggestedType);
     }
 
+    // Remember the last choice separately for each set of offered profilers,
+    // so that e.g. choosing a CPU profile for a Node.js program (where traces
+    // aren't available) doesn't change the default for browsers.
+    const key = supported.map(t => t.type).join(',');
     const chosen = await this.pickWithLastDefault(
       l10n.t('Type of profile'),
-      ProfilerFactory.ctors.filter(ctor => ctor.canApplyTo(params)),
-      this.lastChosenType,
+      supported,
+      this.lastChosenType.get(key),
     );
     if (chosen) {
-      this.lastChosenType = chosen.label;
+      this.lastChosenType.set(key, chosen.label);
     }
 
     return chosen;
+  }
+
+  /**
+   * Gets the profilers that the session's target supports.
+   */
+  private async getSupportedTypes(session: vscode.DebugSession) {
+    try {
+      const { types }: Dap.GetSupportedProfilersResult = await session.customRequest(
+        'getSupportedProfilers',
+        {},
+      );
+      return ProfilerFactory.ctors.filter(ctor => types.includes(ctor.type));
+    } catch {
+      // the target isn't ready yet; offer the profilers that don't need checks
+      const params = session.configuration as AnyLaunchConfiguration;
+      return ProfilerFactory.ctors.filter(ctor => !ctor.isSupported && ctor.canApplyTo(params));
+    }
   }
 
   /**

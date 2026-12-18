@@ -4,6 +4,7 @@
 
 import { Container, inject, injectable } from 'inversify';
 import { Event } from 'vscode';
+import Cdp from '../../cdp/api';
 import { IDisposable } from '../../common/disposable';
 import { AnyLaunchConfiguration } from '../../configuration';
 import Dap from '../../dap/api';
@@ -11,6 +12,7 @@ import { IContainer } from '../../ioc-extras';
 import { BasicCpuProfiler } from './basicCpuProfiler';
 import { BasicHeapProfiler } from './basicHeapProfiler';
 import { HeapDumpProfiler } from './heapDumpProfiler';
+import { TraceProfiler } from './traceProfiler';
 
 /**
  * Single profile returned from the IProfiler as a RAII.
@@ -76,9 +78,34 @@ export interface IProfilerCtor {
   readonly editable?: boolean;
 
   /**
+   * Order in which the profiler is shown in pickers, lower values first. The
+   * first profiler is selected by default. Defaults to 0.
+   */
+  readonly sortOrder?: number;
+
+  /**
+   * Editors to open the resulting file with, in order of preference. The
+   * first one whose extension is installed is used; otherwise the file is
+   * opened with the default editor.
+   */
+  readonly preferredEditors?: ReadonlyArray<{ extensionId: string; viewType: string }>;
+
+  /**
    * Returns whether this profiler can apply to the given target,
    */
   canApplyTo(options: AnyLaunchConfiguration): boolean;
+
+  /**
+   * Returns whether the debug target supports this profiler. Checked in
+   * addition to `canApplyTo`, for profilers that only some targets support.
+   */
+  isSupported?(cdp: Cdp.Api): Promise<boolean>;
+
+  /**
+   * Gets the name of the file to save a profile in, including its extension.
+   * Defaults to {@link getDefaultProfileName} plus the extension.
+   */
+  getFilename?(date?: Date): string;
 }
 
 export const IProfilerFactory = Symbol('IProfilerFactory');
@@ -118,6 +145,7 @@ export class ProfilerFactory implements IProfilerFactory {
     BasicCpuProfiler,
     BasicHeapProfiler,
     HeapDumpProfiler,
+    TraceProfiler,
   ];
 
   constructor(@inject(IContainer) private readonly container: Container) {}
