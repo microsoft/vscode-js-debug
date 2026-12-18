@@ -45,29 +45,19 @@ export async function debugNpmScript(inFolder?: vscode.WorkspaceFolder | string)
     return runScript(scripts[0]);
   }
 
-  // For multi-root workspaces, prefix the script name with the workspace
-  // directory name so the user knows where it's coming from.
+  // When scripts come from several package.json's, show which one each script
+  // is from (like the tasks picker) so they can be told apart and filtered.
   const multiDir = scripts.some(s => s.directory !== scripts[0].directory);
   const quickPick = vscode.window.createQuickPick<ScriptPickItem>();
-
-  let lastDir: string | undefined;
-  const items: ScriptPickItem[] = [];
-  for (const script of scripts) {
-    if (script.directory !== lastDir && multiDir) {
-      items.push({
-        label: path.basename(script.directory),
-        kind: vscode.QuickPickItemKind.Separator,
-      });
-      lastDir = script.directory;
-    }
-
-    items.push({
-      script,
-      label: script.name,
-      description: script.command,
-    });
-  }
-  quickPick.items = items;
+  quickPick.matchOnDescription = true;
+  quickPick.items = scripts.map(script => ({
+    script,
+    label: script.name,
+    description: multiDir
+      ? vscode.workspace.asRelativePath(path.join(script.directory, 'package.json'))
+      : script.command,
+    detail: multiDir ? script.command : undefined,
+  }));
 
   quickPick.onDidAccept(async () => {
     // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
