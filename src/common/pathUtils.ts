@@ -233,11 +233,17 @@ export const splitWithDriveLetter = (inputPath: string) => {
 };
 
 /**
+ * Gets whether a relative path points to a parent directory, i.e. it is `..`
+ * or starts with a `..` segment. Names like `..foo` are not parent references.
+ */
+export const isParentRelativePath = (rel: string) => /^\.\.([\\/]|$)/.test(rel);
+
+/**
  * Gets whether the child is a subdirectory of its parent.
  */
 export const isSubdirectoryOf = (parent: string, child: string) => {
   const rel = path.relative(parent, child);
-  return rel.length && !path.isAbsolute(rel) && !rel.startsWith('..');
+  return rel.length && !path.isAbsolute(rel) && !isParentRelativePath(rel);
 };
 
 /**
@@ -245,7 +251,7 @@ export const isSubdirectoryOf = (parent: string, child: string) => {
  */
 export const isSubpathOrEqualTo = (parent: string, child: string) => {
   const rel = path.relative(parent, child);
-  return !path.isAbsolute(rel) && !rel.startsWith('..');
+  return !path.isAbsolute(rel) && !isParentRelativePath(rel);
 };
 
 /**
