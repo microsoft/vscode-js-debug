@@ -15,7 +15,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { LocalFsUtils } from '../../common/fsUtils';
 import { createProcfs, PosixProcessTree } from './posixProcessTree';
-import { analyseArguments, getPickerEntry } from './processTree';
+import { analyseArguments, getPickerEntry, isNodeModulesScript } from './processTree';
 
 describe('process tree', () => {
   describe('analyze arguments', () => {
@@ -47,6 +47,18 @@ describe('process tree', () => {
         });
       });
     }
+  });
+
+  it('detects scripts run from node_modules', () => {
+    const inputs = [
+      '/app/node_modules/.bin/nodemon server.js',
+      '--inspect node_modules/mocha/bin/mocha.js test',
+      '"C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" run dev',
+      'server.js',
+      'server.js --config node_modules/config.json',
+      '/app/my_node_modules/server.js',
+    ];
+    expect(inputs.map(isNodeModulesScript)).to.deep.equal([true, true, true, false, false, false]);
   });
 
   describe('posix ps output', () => {
