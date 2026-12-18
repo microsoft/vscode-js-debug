@@ -26,6 +26,8 @@ import {
   ResolvingNodeAttachConfiguration,
   ResolvingNodeLaunchConfiguration,
 } from '../../configuration';
+import { ErrorCodes } from '../../dap/errors';
+import { ProtocolError } from '../../dap/protocolError';
 import { ExtensionContext } from '../../ioc-extras';
 import { INvmResolver } from '../../targets/node/nvmResolver';
 import { fixInspectFlags } from '../configurationUtils';
@@ -163,11 +165,23 @@ export class NodeConfigurationResolver extends BaseConfigurationResolver<AnyNode
       // nvm support
       const nvmVersion = config.runtimeVersion;
       if (typeof nvmVersion === 'string' && nvmVersion !== 'default') {
-        const { directory, binary } = await this.nvmResolver.resolveNvmVersionPath(nvmVersion);
-        config.env = new EnvironmentVars(config.env).addToPath(directory, 'prepend', true).value;
-        config.runtimeExecutable = !config.runtimeExecutable || config.runtimeExecutable === 'node'
-          ? binary
-          : config.runtimeExecutable;
+        try {
+          const { directory, binary } = await this.nvmResolver.resolveNvmVersionPath(nvmVersion);
+          config.env = new EnvironmentVars(config.env).addToPath(directory, 'prepend', true).value;
+          config.runtimeExecutable =
+            !config.runtimeExecutable || config.runtimeExecutable === 'node'
+              ? binary
+              : config.runtimeExecutable;
+        } catch (e) {
+          // With no version manager installed, warn and run the default Node.js
+          // (#1094). A version missing from an installed manager is still an error.
+          if (!(e instanceof ProtocolError) || e.cause.id !== ErrorCodes.NvmOrNvsNotFound) {
+            throw e;
+          }
+          vscode.window.showWarningMessage(
+            l10n.t('{0} Using the default Node.js installation instead.', e.message),
+          );
+        }
       }
 
       // when using "integratedTerminal" ensure that debug console doesn't get activated; see https://github.com/Microsoft/vscode/issues/43164
