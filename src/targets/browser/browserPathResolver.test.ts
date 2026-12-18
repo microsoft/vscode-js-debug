@@ -184,6 +184,32 @@ describe('BrowserPathResolver', () => {
         Logger.null,
       );
 
+    describe('wildcard path mappings', () => {
+      const webRoot = path.join(testFixturesDir, 'web');
+      const localRoot = path.join(testFixturesDir, 'client');
+      const serverPath = '/assets/*/scripts';
+
+      it('maps a versioned URL to a fixed local folder', async () => {
+        const localFile = path.join(localRoot, 'app.js');
+        (fsUtils.exists as ReturnType<typeof stub>).withArgs(localFile).resolves(true);
+        const target = resolver({ pathMapping: { '/': webRoot, [serverPath]: localRoot } });
+        expect(
+          await target.urlToAbsolutePath({
+            url: 'http://localhost:1234/assets/11.00/scripts/app.js',
+          }),
+        )
+          .to.equal(localFile);
+      });
+
+      it('matches different deployed versions when installing a breakpoint', () => {
+        const target = resolver({ pathMapping: { '/': webRoot, [serverPath]: localRoot } });
+        const pattern = new RegExp(target.absolutePathToUrlRegexp(path.join(localRoot, 'app.js')));
+        expect(pattern.test('http://localhost:1234/assets/11.00/scripts/app.js')).to.be.true;
+        expect(pattern.test('http://localhost:1234/assets/12.00/scripts/app.js')).to.be.true;
+        expect(pattern.test('http://localhost:1234/assets/11/00/scripts/app.js')).to.be.false;
+      });
+    });
+
     it('selects webRoot correctly', () => {
       const e1 = 'http://localhost:1234/foo/bar(\\.html)?';
       expect(

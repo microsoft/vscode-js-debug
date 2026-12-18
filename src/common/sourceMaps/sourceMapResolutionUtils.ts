@@ -123,6 +123,14 @@ export const defaultPathMappingResolver: PathMappingResolver = async (
       pattern = '/' + pattern;
     }
 
+    const wildcard = pathMappingWildcardIndex(pattern);
+    const segment = wildcard >= 0 && scriptUrlPath.split('/')[wildcard];
+    if (segment) {
+      const segments = pattern.split('/');
+      segments[wildcard] = segment;
+      pattern = segments.join('/');
+    }
+
     if (pathMappingPatternMatchesPath(pattern, scriptUrlPath)) {
       return toClientPath(pattern, mappingRHS, scriptUrlPath);
     }
@@ -177,6 +185,13 @@ export const moduleAwarePathMappingResolver =
     // the package root as the sourceRoot.
     return explicit || implicit;
   };
+
+/** Returns the position of a single '*' directory segment in a URL prefix. */
+export function pathMappingWildcardIndex(pattern: string): number {
+  const parts = pattern.split('/');
+  const index = parts.indexOf('*');
+  return index >= 0 && index === parts.lastIndexOf('*') ? index : -1;
+}
 
 function pathMappingPatternMatchesPath(pattern: string, scriptPath: string): boolean {
   if (pattern === scriptPath) {
