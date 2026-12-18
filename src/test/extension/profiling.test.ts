@@ -793,6 +793,22 @@ describe('profiling', () => {
       expect(types).to.not.include('trace');
     });
 
+    itIntegrates('reports an error when a trace is requested for Node.js', async ({ r }) => {
+      await r.initialize;
+
+      const handle = await r.runScript(script);
+      await handle.load();
+      // the test DAP API resolves failed requests with their error message
+      const result: unknown = await handle.dap.startProfile({ type: 'trace' });
+      expect(result).to.be.a('string').that.contains('does not support');
+
+      // the failed attempt does not leave a profile running
+      const startedEvent = handle.dap.once('profileStarted');
+      await handle.dap.startProfile({ type: 'cpu' });
+      await handle.dap.stopProfile({});
+      await assertValidOutputFile((await startedEvent).file);
+    });
+
     itIntegrates('records a trace', async ({ r }) => {
       const p = await r.launchUrlAndLoad('index.html');
       expect((await p.dap.getSupportedProfilers({})).types).to.include('trace');
@@ -891,6 +907,26 @@ describe('profiling', () => {
         );
         expect(labels[0]).to.equal('CPU Profile');
         expect(labels).to.not.include('Performance Trace');
+      });
+
+      it('shows an error when a trace is requested for Node.js', async () => {
+        const showErrorMessage = stub(vscode.window, 'showErrorMessage');
+        try {
+          const session = await startSession({ type: DebugType.Node, program: script });
+          await runCommand(vscode.commands, Commands.StartProfile, {
+            sessionId: session.id,
+            type: 'trace',
+            termination: { type: 'manual' },
+          });
+
+          await eventuallyOk(() => {
+            expect(showErrorMessage.called).to.be.true;
+            expect(showErrorMessage.getCall(0).args[0]).to.contain('does not support');
+          }, 5000);
+          await eventuallyOk(() => expect(session.name).to.not.contain('Profiling'), 2000);
+        } finally {
+          showErrorMessage.restore();
+        }
       });
 
       it('works with pure command API', async () => {

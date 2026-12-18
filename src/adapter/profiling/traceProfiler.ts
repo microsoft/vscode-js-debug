@@ -11,9 +11,9 @@ import { TextDecoder } from 'util';
 import { createGzip } from 'zlib';
 import Cdp from '../../cdp/api';
 import { ICdpApi, ProtocolError as CdpProtocolError } from '../../cdp/connection';
-import { DisposableList } from '../../common/disposable';
+import { DisposableList, IDisposable } from '../../common/disposable';
 import { EventEmitter } from '../../common/events';
-import { delay } from '../../common/promiseUtil';
+import { disposableTimeout } from '../../common/promiseUtil';
 import { traceAlreadyRunning, traceCaptureError } from '../../dap/errors';
 import { ProtocolError } from '../../dap/protocolError';
 import { FS, FsPromises } from '../../ioc-extras';
@@ -53,6 +53,8 @@ export const traceCategories: readonly string[] = [
 
 /** Time to wait for the target to say whether it supports tracing. */
 const supportCheckTimeout = 2000;
+/** JSON-RPC error code for an unknown method. */
+const methodNotFoundCode = -32601;
 /** Bytes to read from the trace stream at once. */
 const readChunkSize = 1 << 20;
 /** Interval at which to check whether the CDP session closed while waiting. */
@@ -107,13 +109,28 @@ export class TraceProfiler implements IProfiler<void> {
   /**
    * Browser targets support the `Tracing` domain, but Node.js targets don't
    * (they have `NodeTracing` instead) and reply that the method wasn't found.
+   * Returns undefined if the target didn't answer in time or another error
+   * occurred, so that support is checked again later.
    */
-  public static async isSupported(cdp: Cdp.Api) {
-    const result = await Promise.race([
-      cdp.Tracing.getCategories({}),
-      delay(supportCheckTimeout).then(() => undefined),
-    ]);
-    return !!result;
+  public static async isSupported(
+    cdp: Cdp.Api,
+    timeout = supportCheckTimeout,
+  ): Promise<boolean | undefined> {
+    let timer: IDisposable | undefined;
+    try {
+      return await Promise.race([
+        cdp.session.sendOrDie('Tracing.getCategories', {}).then(() => true),
+        new Promise<undefined>(resolve => (timer = disposableTimeout(() =>
+          resolve(undefined), timeout))
+        ),
+      ]);
+    } catch (e) {
+      return e instanceof CdpProtocolError && e.cause?.code === methodNotFoundCode
+        ? false
+        : undefined;
+    } finally {
+      timer?.dispose();
+    }
   }
 
   /**

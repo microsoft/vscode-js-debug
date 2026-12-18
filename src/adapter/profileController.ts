@@ -11,13 +11,14 @@ import Cdp from '../cdp/api';
 import { ICdpApi } from '../cdp/connection';
 import { AnyLaunchConfiguration } from '../configuration';
 import Dap from '../dap/api';
-import { invalidConcurrentProfile } from '../dap/errors';
+import { invalidConcurrentProfile, profilerNotSupported } from '../dap/errors';
 import { ProtocolError } from '../dap/protocolError';
 import { IShutdownParticipants, ShutdownOrder } from '../ui/shutdownParticipants';
 import { BreakpointEnableFilter, BreakpointManager } from './breakpoints';
 import { UserDefinedBreakpoint } from './breakpoints/userDefinedBreakpoint';
 import { getDefaultProfileName, IProfile, IProfilerFactory, ProfilerFactory } from './profiling';
 import { BasicCpuProfiler } from './profiling/basicCpuProfiler';
+import { ProfilerSupport } from './profiling/profilerSupport';
 import { Thread } from './threads';
 
 /**
@@ -41,7 +42,7 @@ interface IRunningProfile {
 export class ProfileController implements IProfileController {
   private profile?: Promise<IRunningProfile>;
   private seenConsoleProfileNames = Object.create(null);
-  private supportedProfilers?: Promise<string[]>;
+  private readonly support: ProfilerSupport;
 
   constructor(
     @inject(ICdpApi) private readonly cdp: Cdp.Api,
@@ -49,8 +50,10 @@ export class ProfileController implements IProfileController {
     @inject(BasicCpuProfiler) private readonly basicCpuProfiler: BasicCpuProfiler,
     @inject(BreakpointManager) private readonly breakpoints: BreakpointManager,
     @inject(IShutdownParticipants) private readonly shutdown: IShutdownParticipants,
-    @inject(AnyLaunchConfiguration) private readonly launchConfig: AnyLaunchConfiguration,
-  ) {}
+    @inject(AnyLaunchConfiguration) launchConfig: AnyLaunchConfiguration,
+  ) {
+    this.support = new ProfilerSupport(ProfilerFactory.ctors, launchConfig, cdp);
+  }
 
   /**
    * @inheritdoc
@@ -64,7 +67,7 @@ export class ProfileController implements IProfileController {
     dap.on('stopProfile', () => this.stopProfiling(dap));
 
     dap.on('getSupportedProfilers', async () => ({
-      types: await this.getSupportedProfilers(),
+      types: await this.support.getSupportedTypes(),
     }));
 
     this.cdp.Profiler.on('consoleProfileStarted', () => {
@@ -126,6 +129,12 @@ export class ProfileController implements IProfileController {
   }
 
   private async startProfileInner(dap: Dap.Api, thread: Thread, params: Dap.StartProfileParams) {
+    const ctor = ProfilerFactory.ctors.find(c => c.type === params.type);
+    // if support is unknown (e.g. the check timed out), try anyway
+    if (ctor && (await this.support.isSupported(ctor)) === false) {
+      throw new ProtocolError(profilerNotSupported(ctor.label));
+    }
+
     let keepDebuggerOn = false;
     let enableFilter: BreakpointEnableFilter;
     if (params.stopAtBreakpoint?.length) {
@@ -187,27 +196,6 @@ export class ProfileController implements IProfileController {
     }
 
     return {};
-  }
-
-  /**
-   * Gets the types of profilers that apply to and are supported by the target.
-   */
-  private getSupportedProfilers() {
-    this.supportedProfilers ??= Promise.all(
-      ProfilerFactory.ctors.map(async ctor => {
-        if (!ctor.canApplyTo(this.launchConfig)) {
-          return undefined;
-        }
-
-        if (ctor.isSupported && !(await ctor.isSupported(this.cdp).catch(() => false))) {
-          return undefined;
-        }
-
-        return ctor.type;
-      }),
-    ).then(types => types.filter((t): t is string => !!t));
-
-    return this.supportedProfilers;
   }
 
   private async disposeProfile({ profile, enableFilter, keptDebuggerOn }: IRunningProfile) {

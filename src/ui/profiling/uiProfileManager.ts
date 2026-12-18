@@ -220,6 +220,7 @@ export class UiProfileManager implements IDisposable {
       }
 
       this.activeSessions.delete(uiSession.session.id);
+      this.sessionStates.remove(uiSession.session.id);
       uiSession.dispose();
       this.updateStatusBar();
     });
@@ -360,11 +361,18 @@ export class UiProfileManager implements IDisposable {
    * Picks the profiler type to run in the session.
    */
   private async pickType(session: vscode.DebugSession, suggestedType?: string) {
-    const supported = await this.getSupportedTypes(session);
     if (suggestedType) {
-      return supported.find(t => t.type === suggestedType);
+      // The adapter checks whether the target supports the type when starting
+      // and reports an error if it doesn't.
+      const ctor = ProfilerFactory.ctors.find(t => t.type === suggestedType);
+      if (!ctor) {
+        vscode.window.showErrorMessage(l10n.t('Unknown profile type "{0}"', suggestedType));
+      }
+
+      return ctor;
     }
 
+    const supported = await this.getSupportedTypes(session);
     // Remember the last choice separately for each set of offered profilers,
     // so that e.g. choosing a CPU profile for a Node.js program (where traces
     // aren't available) doesn't change the default for browsers.

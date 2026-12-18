@@ -98,8 +98,10 @@ export interface IProfilerCtor {
   /**
    * Returns whether the debug target supports this profiler. Checked in
    * addition to `canApplyTo`, for profilers that only some targets support.
+   * Returns undefined if support couldn't be determined right now, e.g.
+   * because the target was too busy to answer, so it's checked again later.
    */
-  isSupported?(cdp: Cdp.Api): Promise<boolean>;
+  isSupported?(cdp: Cdp.Api): Promise<boolean | undefined>;
 
   /**
    * Gets the name of the file to save a profile in, including its extension.

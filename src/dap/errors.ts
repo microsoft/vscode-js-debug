@@ -153,6 +153,12 @@ export const invalidConcurrentProfile = () =>
     ErrorCodes.InvalidConcurrentProfile,
   );
 
+export const profilerNotSupported = (label: string) =>
+  createUserError(
+    l10n.t('This debug target does not support taking a "{0}" profile.', label),
+    ErrorCodes.ProfileCaptureError,
+  );
+
 export const traceCaptureError = (message: string) =>
   createUserError(
     l10n.t('An error occurred recording a performance trace: {0}', message),
