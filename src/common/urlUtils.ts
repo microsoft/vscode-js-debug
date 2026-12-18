@@ -204,6 +204,11 @@ export function completeUrlEscapingRoot(base: string | undefined, relative: stri
     return relative;
   }
 
+  // Root- and protocol-relative references can't escape the root, resolve them normally.
+  if (relative.startsWith('/')) {
+    return new URL(relative, url).href;
+  }
+
   let s = url.protocol + '//';
   if (url.username) s += url.username + ':' + url.password + '@';
   s += url.host;

@@ -19,6 +19,7 @@ import {
 } from '@jridgewell/trace-mapping';
 import { fixDriveLetterAndSlashes } from '../pathUtils';
 import { completeUrlEscapingRoot, isDataUri } from '../urlUtils';
+import { getFullSourceEntry } from './sourceMapResolutionUtils';
 
 export interface ISourceMapMetadata {
   sourceMapUrl: string;
@@ -111,7 +112,7 @@ export class SourceMap {
         isDataUri(this.metadata.sourceMapUrl)
           ? this.metadata.compiledPath
           : this.metadata.sourceMapUrl,
-        this.sourceRoot + sourceUrl,
+        getFullSourceEntry(this.sourceRoot, sourceUrl),
       ),
     );
   }
