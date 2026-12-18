@@ -61,7 +61,7 @@ Once enabled, you can toggle Auto Attach by clicking the `Auto Attach: On/Off` b
 
 You can capture and view performance profiles natively in VS Code, by clicking on the ⚪ button in the Call Stack view, or through the `Debug: Take Performance Profile` command. The profile information collected through VS Code is sourcemap-aware.
 
-We support taking and visualizating CPU profiles, heap profiles, and heap snapshots.
+We support taking and visualizating CPU profiles, heap profiles, and heap snapshots. In browsers, you can also record a performance trace like the browser devtools' Performance panel, which is saved as a `Trace-*.json.gz` file that you can open in VS Code or the devtools.
 
 <details>
   <summary>Preview</summary>

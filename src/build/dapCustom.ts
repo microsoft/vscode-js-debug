@@ -257,6 +257,24 @@ const dapCustom: JSONSchema4 = {
 
     ...makeRequest('stopProfile', 'Stops a running profile.'),
 
+    ...makeRequest(
+      'getSupportedProfilers',
+      'Gets the types of profiles that can be taken of the target.',
+      {},
+      {
+        required: ['types'],
+        properties: {
+          types: {
+            type: 'array',
+            items: {
+              type: 'string',
+            },
+            description: 'Profiler types that can be passed to `startProfile`.',
+          },
+        },
+      },
+    ),
+
     ...makeEvent('profileStarted', 'Fired when a profiling state changes.', {
       required: ['type', 'file'],
       properties: {
