@@ -697,6 +697,11 @@ export class Thread implements IVariableStoreLocationProvider {
     };
   }
 
+  /** Updates the value `$returnValue` refers to in evaluations. */
+  public setReturnedValue(value: Cdp.Runtime.RemoteObject) {
+    this.evaluator.setReturnedValue(value);
+  }
+
   private getHoverEvalTimeout() {
     const configuredTimeout = this.launchConfig.timeouts?.hoverEvaluation;
     if (configuredTimeout === undefined) {

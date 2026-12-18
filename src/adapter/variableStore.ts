@@ -17,6 +17,7 @@ import * as errors from '../dap/errors';
 import { ProtocolError } from '../dap/protocolError';
 import { ClientCapabilities, IClientCapabilies } from './clientCapabilities';
 import { IWasmVariable, IWasmVariableEvaluation, WasmScope } from './dwarf/wasmSymbolProvider';
+import { returnValueStr } from './evaluator';
 import { AnsiStyles } from './messageFormat';
 import * as objectPreview from './objectPreview';
 import { MapPreview, SetPreview } from './objectPreview/betterTypes';
@@ -1495,7 +1496,12 @@ class Scope implements IVariableContainer {
     }
 
     const newValue = toCallArgument(evaluated.result);
-    const ok = this.ref.isObjectBased
+    const returnValue = this.extraProperties.find(
+      p => p.name === name && p.accessor === returnValueStr,
+    );
+    const ok = returnValue
+      ? await this.context.cdp.Debugger.setReturnValue({ newValue })
+      : this.ref.isObjectBased
       ? await this.setObjectProperty(name, newValue)
       : await this.context.cdp.Debugger.setVariableValue({
         callFrameId: this.ref.callFrameId,
@@ -1507,7 +1513,15 @@ class Scope implements IVariableContainer {
       throw new ProtocolError(errors.createUserError(l10n.t('Unable to set variable value')));
     }
 
-    return this.context.createVariableByType({ name }, evaluated.result);
+    if (returnValue) {
+      returnValue.value = evaluated.result;
+      this.ref.stackFrame.updateReturnValue(evaluated.result);
+    }
+
+    return this.context.createVariableByType(
+      { name, accessor: returnValue?.accessor },
+      evaluated.result,
+    );
   }
 
   /**
