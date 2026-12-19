@@ -17,6 +17,7 @@ import * as errors from '../dap/errors';
 import { ProtocolError } from '../dap/protocolError';
 import { ClientCapabilities, IClientCapabilies } from './clientCapabilities';
 import { IWasmVariable, IWasmVariableEvaluation, WasmScope } from './dwarf/wasmSymbolProvider';
+import { returnValueStr } from './evaluator';
 import { AnsiStyles } from './messageFormat';
 import * as objectPreview from './objectPreview';
 import { MapPreview, SetPreview } from './objectPreview/betterTypes';
@@ -76,6 +77,8 @@ export interface IScopeRef {
   stackFrame: StackFrame;
   callFrameId: Cdp.Debugger.CallFrameId;
   scopeNumber: number;
+  /** Whether an object holds the scope's variables, as in `global` and `with` scopes. */
+  isObjectBased?: boolean;
 }
 
 const enum SortOrder {
@@ -177,6 +180,8 @@ interface IContextInit {
   sortOrder?: number;
   /** Indicates if this variable represents a custom property from debug.properties. */
   isCustomProperty?: boolean;
+  /** Expression which reads this variable in a scope, if its name can't be used. */
+  accessor?: string;
 }
 
 interface IContextSettings {
@@ -202,6 +207,8 @@ class VariableContext {
    * Indicates if this variable represents a custom property from debug.properties.
    */
   public readonly isCustomProperty?: boolean;
+  /** Expression which reads this variable in a scope, if its name can't be used. */
+  public readonly accessor?: string;
 
   public get customDescriptionGenerator() {
     return this.settings.customDescriptionGenerator;
@@ -221,6 +228,7 @@ class VariableContext {
     this.presentationHint = ctx.presentationHint;
     this.sortOrder = ctx.sortOrder || SortOrder.Default;
     this.isCustomProperty = ctx.isCustomProperty;
+    this.accessor = ctx.accessor;
   }
 
   /**
@@ -571,7 +579,7 @@ class VariableContext {
     const hasGetter = p.get && p.get.type !== 'undefined';
     const hasSetter = p.set && p.set.type !== 'undefined';
 
-    const ctx: Required<IContextInit> = {
+    const ctx: Required<Omit<IContextInit, 'accessor'>> = {
       name: p.name,
       sortOrder: SortOrder.Default,
       isCustomProperty: false,
@@ -673,7 +681,7 @@ class Variable implements IVariable {
     }
 
     if (!(parent instanceof Variable)) {
-      return this.context.name;
+      return this.context.accessor ?? this.context.name;
     }
 
     if (isCustomProperty) {
@@ -1458,11 +1466,9 @@ class Scope implements IVariableContainer {
   public async getChildren(_params: Dap.VariablesParams): Promise<IVariable[]> {
     const variables = await this.context.createObjectPropertyVars(this.remoteObject);
     const existing = new Set(variables.map(v => v.name));
-    for (const extraProperty of this.extraProperties) {
-      if (!existing.has(extraProperty.name)) {
-        variables.push(
-          this.context.createVariableByType({ name: extraProperty.name }, extraProperty.value),
-        );
+    for (const { name, accessor, value } of this.extraProperties) {
+      if (!existing.has(name)) {
+        variables.push(this.context.createVariableByType({ name, accessor }, value));
       }
     }
 
@@ -1489,19 +1495,64 @@ class Scope implements IVariableContainer {
       throw new ProtocolError(errorFromException(evaluated.exceptionDetails));
     }
 
-    await this.context.cdp.Debugger.setVariableValue({
-      callFrameId: this.ref.callFrameId,
-      scopeNumber: this.ref.scopeNumber,
-      variableName: name,
-      newValue: toCallArgument(evaluated.result),
-    });
+    const newValue = toCallArgument(evaluated.result);
+    const returnValue = this.extraProperties.find(
+      p => p.name === name && p.accessor === returnValueStr,
+    );
+    const ok = returnValue
+      ? await this.context.cdp.Debugger.setReturnValue({ newValue })
+      : this.ref.isObjectBased
+      ? await this.setObjectProperty(name, newValue)
+      : await this.context.cdp.Debugger.setVariableValue({
+        callFrameId: this.ref.callFrameId,
+        scopeNumber: this.ref.scopeNumber,
+        variableName: name,
+        newValue,
+      });
+    if (!ok) {
+      throw new ProtocolError(errors.createUserError(l10n.t('Unable to set variable value')));
+    }
 
-    return this.context.createVariableByType({ name }, evaluated.result);
+    if (returnValue) {
+      returnValue.value = evaluated.result;
+      this.ref.stackFrame.updateReturnValue(evaluated.result);
+    }
+
+    return this.context.createVariableByType(
+      { name, accessor: returnValue?.accessor },
+      evaluated.result,
+    );
+  }
+
+  /**
+   * Sets a variable of an object-based scope, which `setVariableValue` doesn't
+   * support. Returns false if the scope's object has no such property.
+   */
+  private async setObjectProperty(name: string, value: Cdp.Runtime.CallArgument) {
+    const result = await this.context.cdp.Runtime.callFunctionOn({
+      objectId: this.remoteObject.objectId,
+      functionDeclaration: `function(name, value) {
+        'use strict';
+        if (!(name in this)) return false;
+        this[name] = value;
+        return true;
+        ${getSourceSuffix()} }`,
+      arguments: [toCallArgument(name), value],
+      returnByValue: true,
+      silent: true,
+    });
+    if (result?.exceptionDetails) {
+      throw new ProtocolError(errorFromException(result.exceptionDetails));
+    }
+
+    return !!result?.result.value;
   }
 }
 
 export interface IExtraProperty {
   name: string;
+  /** Expression which reads the property, if its name can't be used. */
+  accessor?: string;
   value: Cdp.Runtime.RemoteObject;
 }
 

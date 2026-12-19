@@ -31,6 +31,7 @@ export const enum Capability {
   UseSpacesInRequirePath,
   UseInspectPublishUid,
   UseExperimentalNetworking,
+  UseTypeScriptNatively,
 }
 
 /**
@@ -137,6 +138,11 @@ export class NodeBinary {
       && binariesSupportNodeFlags.includes(getNormalizedBinaryName(path))
     ) {
       this.capabilities.add(Capability.UseExperimentalNetworking);
+    }
+
+    // type stripping is on by default since Node 22.18 and 23.6
+    if (version.gte(version.major === 22 ? new Semver(22, 18, 0) : new Semver(23, 6, 0))) {
+      this.capabilities.add(Capability.UseTypeScriptNatively);
     }
   }
 

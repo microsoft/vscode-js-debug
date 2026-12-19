@@ -54,4 +54,19 @@ describe('SourceMap', () => {
 
     expect(map.sourceContentFor('one.js')).to.eq(sampleSource);
   });
+
+  it('joins a sourceRoot without a trailing slash', () => {
+    const map = new SourceMap(
+      new AnyMap(basicSourceMap),
+      {
+        sourceMapUrl: 'http://localhost:8080/js/app.js.map',
+        compiledPath: 'http://localhost:8080/js/app.js',
+      },
+      '../src',
+      ['one.js'],
+      false,
+    );
+
+    expect(map.computedSourceUrl('one.js')).to.eq('http://localhost:8080/js/../src/one.js');
+  });
 });

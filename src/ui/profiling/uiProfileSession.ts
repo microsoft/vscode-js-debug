@@ -64,6 +64,12 @@ export class UiProfileSession implements IDisposable {
       }),
       vscode.debug.onDidTerminateDebugSession(s => {
         if (s === session) {
+          if (this.state !== State.Stopped) {
+            vscode.window.showWarningMessage(
+              l10n.t('The debug session ended before the profile was saved.'),
+            );
+          }
+
           this.stopEmitter.fire(undefined);
         }
       }),

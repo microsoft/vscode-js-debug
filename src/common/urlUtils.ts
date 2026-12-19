@@ -204,6 +204,11 @@ export function completeUrlEscapingRoot(base: string | undefined, relative: stri
     return relative;
   }
 
+  // Root- and protocol-relative references can't escape the root, resolve them normally.
+  if (relative.startsWith('/')) {
+    return new URL(relative, url).href;
+  }
+
   let s = url.protocol + '//';
   if (url.username) s += url.username + ':' + url.password + '@';
   s += url.host;
@@ -302,6 +307,19 @@ export function fileUrlToAbsolutePath(urlOrPath: string): string | undefined {
   }
 
   return fixDriveLetterAndSlashes(urlOrPath);
+}
+
+/**
+ * Decodes a source map `sources` entry. Per the source map spec these are
+ * URLs, so e.g. `%5Bfoo%5D.ts` refers to `[foo].ts`. Returns the input
+ * as-is if it's not validly encoded.
+ */
+export function decodeSourceMapSource(url: string): string {
+  try {
+    return decodeURIComponent(url);
+  } catch {
+    return url;
+  }
 }
 
 /**

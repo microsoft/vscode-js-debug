@@ -24,6 +24,7 @@ import { BrowserSourcePathResolver, IOptions } from '../../targets/browser/brows
 import { testFixturesDir } from '../../test/test';
 
 export const testVueMapper: IVueFileMapper = {
+  configFingerprint: 'test',
   lookup: async url => path.join(testFixturesDir, 'web', 'looked up', url),
   getVueHandling: url =>
     url.includes('lookup.vue')
@@ -111,7 +112,7 @@ describe('BrowserPathResolver', () => {
         new FileGlobList({ rootPath: testFixturesDir, patterns: ['**/*.vue'] }),
         {
           streamChildrenWithSourcemaps() {
-            return Promise.resolve({ values: [], state: undefined });
+            return Promise.resolve([]);
           },
           streamAllChildren(_files, onChild) {
             return Promise.all([
@@ -148,8 +149,10 @@ describe('BrowserPathResolver', () => {
     exists(path: string): Promise<boolean> {
       switch (path) {
         case 'c:\\Users\\user\\Source\\Repos\\Angular Project\\ClientApp\\src\\app\\app.component.html':
+        case 'c:\\Users\\user\\Source\\Repos\\Angular Project\\ClientApp\\src\\components\\Component.vue':
           return Promise.resolve(true);
         case 'c:\\Users\\user\\Source\\Repos\\Angular Project\\wwwroot\\src\\app\\app.component.html':
+        case 'c:\\Users\\user\\Source\\Repos\\Angular Project\\wwwroot\\src\\components\\Component.vue':
           return Promise.resolve(false);
         default:
           throw Error(`Unknown path ${path}`);
@@ -180,6 +183,32 @@ describe('BrowserPathResolver', () => {
         },
         Logger.null,
       );
+
+    describe('wildcard path mappings', () => {
+      const webRoot = path.join(testFixturesDir, 'web');
+      const localRoot = path.join(testFixturesDir, 'client');
+      const serverPath = '/assets/*/scripts';
+
+      it('maps a versioned URL to a fixed local folder', async () => {
+        const localFile = path.join(localRoot, 'app.js');
+        (fsUtils.exists as ReturnType<typeof stub>).withArgs(localFile).resolves(true);
+        const target = resolver({ pathMapping: { '/': webRoot, [serverPath]: localRoot } });
+        expect(
+          await target.urlToAbsolutePath({
+            url: 'http://localhost:1234/assets/11.00/scripts/app.js',
+          }),
+        )
+          .to.equal(localFile);
+      });
+
+      it('matches different deployed versions when installing a breakpoint', () => {
+        const target = resolver({ pathMapping: { '/': webRoot, [serverPath]: localRoot } });
+        const pattern = new RegExp(target.absolutePathToUrlRegexp(path.join(localRoot, 'app.js')));
+        expect(pattern.test('http://localhost:1234/assets/11.00/scripts/app.js')).to.be.true;
+        expect(pattern.test('http://localhost:1234/assets/12.00/scripts/app.js')).to.be.true;
+        expect(pattern.test('http://localhost:1234/assets/11/00/scripts/app.js')).to.be.false;
+      });
+    });
 
     it('selects webRoot correctly', () => {
       const e1 = 'http://localhost:1234/foo/bar(\\.html)?';
@@ -230,11 +259,59 @@ describe('BrowserPathResolver', () => {
     });
   });
 
+  it('decodes relative source map source URLs', async () => {
+    const webRoot = path.join(testFixturesDir, 'web');
+    const resolver = new BrowserSourcePathResolver(
+      testVueMapper,
+      fsUtils,
+      {
+        workspaceFolder: testFixturesDir,
+        pathMapping: { '/': webRoot },
+        clientID: 'vscode',
+        baseUrl: 'http://localhost:1234/',
+        sourceMapOverrides: defaultSourceMapPathOverrides(webRoot),
+        localRoot: null,
+        remoteRoot: null,
+        resolveSourceMapLocations: null,
+        remoteFilePrefix: undefined,
+      },
+      Logger.null,
+    );
+
+    expect(
+      await resolver.urlToAbsolutePath({
+        url: '%5Bfoo%5D.ts',
+        map: upcastPartial<SourceMap>({
+          metadata: {
+            compiledPath: path.join(webRoot, 'bundle.js'),
+            sourceMapUrl: path.join(webRoot, 'bundle.js.map'),
+          },
+        }),
+      }),
+    ).to.equal(fixDriveLetter(path.join(webRoot, '[foo].ts')));
+  });
+
   [
-    ['visualstudio', 'ClientApp'],
-    ['vscode', 'wwwroot'],
-  ].forEach(([client, folder]) => {
-    it(`returns ${folder} for ${client} if the webroot path doesn't exist and the modified path does`, async () => {
+    [
+      'visualstudio',
+      'webpack:///src/app/app.component.html',
+      'ClientApp',
+      'src\\app\\app.component.html',
+    ],
+    [
+      'visualstudio',
+      'webpack://vue-app/src/components/Component.vue',
+      'ClientApp',
+      'src\\components\\Component.vue',
+    ],
+    [
+      'vscode',
+      'webpack:///src/app/app.component.html',
+      'wwwroot',
+      'src\\app\\app.component.html',
+    ],
+  ].forEach(([client, url, folder, relativePath]) => {
+    it(`returns ${folder} for ${client} and ${url} if the webroot path doesn't exist and the modified path does`, async () => {
       const webRoot = 'c:\\Users\\user\\Source\\Repos\\Angular Project\\wwwroot';
 
       const resolver = new BrowserSourcePathResolver(
@@ -254,14 +331,13 @@ describe('BrowserPathResolver', () => {
         await Logger.test(),
       );
 
-      const url = 'webpack:///src/app/app.component.html';
       const absolutePath = await resolver.urlToAbsolutePath({
         url,
         map: upcastPartial<SourceMap>({ metadata: { sourceMapUrl: '', compiledPath: 'x' } }),
       });
 
       expect(absolutePath).to.equal(
-        `c:\\Users\\user\\Source\\Repos\\Angular Project\\${folder}\\src\\app\\app.component.html`,
+        `c:\\Users\\user\\Source\\Repos\\Angular Project\\${folder}\\${relativePath}`,
       );
     });
   });

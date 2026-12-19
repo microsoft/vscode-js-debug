@@ -603,6 +603,8 @@ export function formatAsTable(param: Cdp.Runtime.ObjectPreview): string {
 export const messageFormatters: messageFormat.Formatters<ObjectPreview.AnyObject> = new Map([
   ['', (param, context) => previewRemoteObjectInternal(param, context)],
   ['s', (param, context) => formatAsString(param as ObjectPreview.StringObj, context.budget)],
+  // %j arguments are replaced with their JSON string before formatting, see DefaultMessage
+  ['j', (param, context) => formatAsString(param as ObjectPreview.StringObj, context.budget)],
   [
     'i',
     (param, context) =>

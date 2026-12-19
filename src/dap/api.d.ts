@@ -923,6 +923,22 @@ export namespace Dap {
     stopProfileRequest(params: StopProfileParams): Promise<StopProfileResult>;
 
     /**
+     * Gets the types of profiles that can be taken of the target.
+     */
+    on(
+      request: 'getSupportedProfilers',
+      handler: (
+        params: GetSupportedProfilersParams,
+      ) => Promise<GetSupportedProfilersResult | Error>,
+    ): () => void;
+    /**
+     * Gets the types of profiles that can be taken of the target.
+     */
+    getSupportedProfilersRequest(
+      params: GetSupportedProfilersParams,
+    ): Promise<GetSupportedProfilersResult>;
+
+    /**
      * Fired when a profiling state changes.
      */
     profileStarted(params: ProfileStartedEventParams): void;
@@ -1828,6 +1844,13 @@ export namespace Dap {
     stopProfile(params: StopProfileParams): Promise<StopProfileResult>;
 
     /**
+     * Gets the types of profiles that can be taken of the target.
+     */
+    getSupportedProfilers(
+      params: GetSupportedProfilersParams,
+    ): Promise<GetSupportedProfilersResult>;
+
+    /**
      * Fired when a profiling state changes.
      */
     on(request: 'profileStarted', handler: (params: ProfileStartedEventParams) => void): void;
@@ -2539,6 +2562,16 @@ export namespace Dap {
      * The base-0 column number in the source.
      */
     column: integer;
+  }
+
+  export interface GetSupportedProfilersParams {
+  }
+
+  export interface GetSupportedProfilersResult {
+    /**
+     * Profiler types that can be passed to `startProfile`.
+     */
+    types: (string)[];
   }
 
   export interface GotoParams {

@@ -47,6 +47,7 @@ import {
 } from './source';
 import { IPreferredUiLocation, SourceContainer } from './sourceContainer';
 import { InlinedFrame, isStackFrameElement, StackFrame, StackTrace } from './stackTrace';
+import { StepRecovery } from './stepRecovery';
 import { breakOnWasmInit, breakOnWasmSourceUrl } from './templates/breakOnWasm';
 import {
   serializeForClipboard,
@@ -56,11 +57,11 @@ import { IVariableStoreLocationProvider, VariableStore } from './variableStore';
 
 export class ExecutionContext {
   public readonly sourceMapLoads = new Map<string, Promise<IUiLocation[]>>();
-  public readonly scripts: Script[] = [];
+  public readonly scripts = new Set<Script | ISourceScript>();
   /** Script ID paused in after WASM is initialized, from {@link breakOnWasmInit} */
   public breakOnWasmScriptId?: string;
 
-  constructor(public readonly description: Cdp.Runtime.ExecutionContextDescription) {}
+  constructor(public description: Cdp.Runtime.ExecutionContextDescription) {}
 
   get isDefault(): boolean {
     return this.description.auxData && this.description.auxData['isDefault'];
@@ -69,9 +70,14 @@ export class ExecutionContext {
   /** Removes all scripts associated with the context */
   async remove(container: SourceContainer) {
     await Promise.all(
-      this.scripts.map(async s => {
-        const source = await s.source;
-        source.filterScripts(s => s.executionContextId !== this.description.id);
+      [...this.scripts].map(async script => {
+        container.removeScriptById(script);
+        if (!('source' in script)) {
+          return;
+        }
+
+        const source = await script.source;
+        source.filterScripts(s => s !== script);
         if (!source.scripts.length) {
           container.removeSource(source);
         }
@@ -79,6 +85,17 @@ export class ExecutionContext {
     );
   }
 }
+
+/**
+ * Node.js reports `vm` contexts as non-default and without a frame. Those can
+ * be garbage collected right after they're created (Node's `repl` module does
+ * this when it loads), and V8 crashes if `Runtime.evaluate` targets a context
+ * that was collected but not yet discarded (#2446). So don't install the
+ * WebAssembly pause handler in them, at the cost of the early pause for
+ * WebAssembly instantiated inside a `vm` context.
+ */
+const wantsWasmPauseHandler = (context: ExecutionContext) =>
+  context.description.auxData?.isDefault !== false || !!context.description.auxData?.frameId;
 
 export type Script = ISourceScript & {
   source: Promise<Source>;
@@ -188,6 +205,7 @@ export class Thread implements IVariableStoreLocationProvider {
   private _scriptWithSourceMapHandler?: ScriptWithSourceMapHandler;
   private _sourceMapDisabler?: SourceMapDisabler;
   private _expectedPauseReason?: ExpectedPauseReason;
+  private _stepRecovery?: StepRecovery;
   private _excludedCallers: readonly Dap.ExcludedCaller[] = [];
   private _enabledCustomBreakpoints?: ReadonlySet<string>;
   /** Last parsed WASM script ID. Set immediately before breaking in {@link _breakOnWasmScriptId} */
@@ -299,7 +317,11 @@ export class Thread implements IVariableStoreLocationProvider {
 
   public stepOver(): Promise<Dap.NextResult | Dap.Error> {
     return this.stateQueue.enqueue('stepOver', async () => {
-      this._expectedPauseReason = { reason: 'step', direction: StepDirection.Over };
+      this._expectedPauseReason = {
+        reason: 'step',
+        direction: StepDirection.Over,
+        targetFrames: this._pausedDetails?.event.callFrames,
+      };
       const skipList = await this.getCurrentSkipList(StepDirection.Over);
       if (await this._cdp.Debugger.stepOver({ skipList })) {
         return {};
@@ -336,7 +358,11 @@ export class Thread implements IVariableStoreLocationProvider {
 
   public stepOut(): Promise<Dap.StepOutResult | Dap.Error> {
     return this.stateQueue.enqueue('stepOut', async () => {
-      this._expectedPauseReason = { reason: 'step', direction: StepDirection.Out };
+      this._expectedPauseReason = {
+        reason: 'step',
+        direction: StepDirection.Out,
+        targetFrames: this._pausedDetails?.event.callFrames.slice(1),
+      };
 
       if (await this._cdp.Debugger.stepOut({})) {
         return {};
@@ -671,6 +697,11 @@ export class Thread implements IVariableStoreLocationProvider {
     };
   }
 
+  /** Updates the value `$returnValue` refers to in evaluations. */
+  public setReturnedValue(value: Cdp.Runtime.RemoteObject) {
+    this.evaluator.setReturnedValue(value);
+  }
+
   private getHoverEvalTimeout() {
     const configuredTimeout = this.launchConfig.timeouts?.hoverEvaluation;
     if (configuredTimeout === undefined) {
@@ -796,6 +827,10 @@ export class Thread implements IVariableStoreLocationProvider {
   async enableNetworking({
     mirrorEvents,
   }: Dap.EnableNetworkingParams): Promise<Dap.EnableNetworkingResult> {
+    if (this.launchConfig.type === DebugType.ExtensionHost) {
+      throw errors.networkingNotAvailable();
+    }
+
     const ok = await this._cdp.Network.enable({});
     if (!ok) {
       throw errors.networkingNotAvailable();
@@ -925,10 +960,13 @@ export class Thread implements IVariableStoreLocationProvider {
   }
 
   private _executionContextCreated(description: Cdp.Runtime.ExecutionContextDescription) {
-    const context = new ExecutionContext(description);
+    // A script may have already caused us to create this context before CDP announced it.
+    const context = this._executionContexts.get(description.id)
+      ?? new ExecutionContext(description);
+    context.description = description;
     this._executionContexts.set(description.id, context);
 
-    if (this._scriptWithSourceMapHandler) {
+    if (this._scriptWithSourceMapHandler && wantsWasmPauseHandler(context)) {
       this._installWasmPauseHandler(description.id);
     }
 
@@ -962,7 +1000,7 @@ export class Thread implements IVariableStoreLocationProvider {
     if (!context) return;
     this._executionContexts.delete(contextId);
     await this.shutdown.shutdownContext();
-    context.remove(this._sourceContainer);
+    await context.remove(this._sourceContainer);
   }
 
   async _executionContextsCleared() {
@@ -971,14 +1009,16 @@ export class Thread implements IVariableStoreLocationProvider {
     this._executionContexts.clear();
 
     await this.shutdown.shutdownContext();
-    for (const context of removedContexts) {
-      context.remove(this._sourceContainer);
-    }
+    const cleanup = Promise.all(
+      removedContexts.map(context => context.remove(this._sourceContainer)),
+    );
     this._breakpointManager.executionContextWasCleared();
+    await this._clearStepRecovery();
 
     if (pausedDetails && pausedDetails === this._pausedDetails && !this.disposed) {
       this.onResumed();
     }
+    await cleanup;
   }
 
   _ensureDebuggerEnabledAndRefreshDebuggerId() {
@@ -997,14 +1037,36 @@ export class Thread implements IVariableStoreLocationProvider {
     this.exceptionPause.apply(this._cdp);
   }
 
+  private async _clearStepRecovery() {
+    const recovery = this._stepRecovery;
+    this._stepRecovery = undefined;
+    await recovery?.dispose();
+  }
+
   private async _onPaused(event: Cdp.Debugger.PausedEvent) {
-    const hitBreakpoints = event.hitBreakpoints ?? [];
+    let hitBreakpoints = event.hitBreakpoints ?? [];
+    const recovery = this._stepRecovery;
+    if (recovery && hitBreakpoints.some(id => recovery.owns(id))) {
+      hitBreakpoints = hitBreakpoints.filter(id => !recovery.owns(id));
+      if (!hitBreakpoints.length && !recovery.canFinishAt(event.callFrames)) {
+        return this._cdp.Debugger.resume({});
+      }
+
+      event = { ...event, hitBreakpoints };
+    }
+
     // "Break on start" is not actually a by-spec reason in CDP, it's added on from Node.js, so cast `as string`:
     // https://github.com/nodejs/node/blob/9cbf6af5b5ace0cc53c1a1da3234aeca02522ec6/src/node_contextify.cc#L913
     // And Deno uses `debugCommand:
     // https://github.com/denoland/deno/blob/2703996dea73c496d79fcedf165886a1659622d1/core/inspector.rs#L571
-    const isInspectBrk = (event.reason as string) === 'Break on start'
-      || event.reason === 'debugCommand';
+    const isBreakOnStart = (reason: string) =>
+      reason === 'Break on start' || reason === 'debugCommand';
+    const isInspectBrk = isBreakOnStart(event.reason)
+      // V8 reports `ambiguous` when that collides with a breakpoint, such as an
+      // entrypoint breakpoint on the first statement (#2338).
+      || (event.reason === 'ambiguous'
+        && !!event.data?.reasons?.some((r: { reason: string }) => isBreakOnStart(r.reason))
+        && hitBreakpoints.every(id => this._breakpointManager.isEntrypointCdpBreak(id)));
     const location = event.callFrames[0]?.location as Cdp.Debugger.Location | undefined;
     const scriptId = (event.data as IInstrumentationPauseAuxData)?.scriptId || location?.scriptId;
     const isWasmBreak = scriptId
@@ -1061,11 +1123,22 @@ export class Thread implements IVariableStoreLocationProvider {
         // Check if there are any user-defined breakpoints on this line
       } else if (expectedPauseReason?.reason === 'step') {
         // Check if we're in the middle of a step, e.g. stepping over a
-        // function compilation. Stepping in should still remain paused,
-        // and an instrumentation pause in step out should not be possible.
+        // function compilation. Stepping in should still remain paused.
         if (expectedPauseReason.direction === StepDirection.In) {
           // no-op
         } else {
+          // V8 keeps stepping after an instrumentation pause, but pausing on a
+          // breakpoint (such as an entry breakpoint) cancels the step.
+          const { targetFrames } = expectedPauseReason;
+          if (event.reason !== 'instrumentation' && targetFrames && !this._stepRecovery) {
+            this._stepRecovery = await StepRecovery.create(
+              this._cdp,
+              event.callFrames,
+              targetFrames,
+              this.logger,
+            );
+          }
+
           return this._cdp.Debugger.resume({});
         }
       } else {
@@ -1086,6 +1159,9 @@ export class Thread implements IVariableStoreLocationProvider {
         return this.resume();
       }
     }
+
+    // We're going to stop (or start another step), so any recovery is finished.
+    await this._clearStepRecovery();
 
     const stepInBreakpoint = this._waitingForStepIn?.intoTargetBreakpoint;
     if (stepInBreakpoint) {
@@ -1541,6 +1617,10 @@ export class Thread implements IVariableStoreLocationProvider {
           const userEntryBp = this.target.entryBreakpoint;
           if (userEntryBp && hitBreakpoints.includes(userEntryBp.cdpId)) {
             isStopOnEntry = true; // But if it matches the entry breakpoint id, then it's probably stop on entry
+            this.target.entryBreakpoint = undefined;
+            this._cdp.Debugger.removeBreakpoint({ breakpointId: userEntryBp.cdpId }).catch(
+              () => {},
+            );
             const entryBreakpointSource = this._sourceContainer.source({
               path: fileUrlToAbsolutePath(userEntryBp.path),
             });
@@ -1630,31 +1710,21 @@ export class Thread implements IVariableStoreLocationProvider {
   }
 
   private _onScriptParsed(event: Cdp.Debugger.ScriptParsedEvent) {
-    const sourceScript: Script | ISourceScript = {
-      url: event.url,
-      hasSourceURL: !!event.hasSourceURL,
-      embedderName: event.embedderName,
-      scriptId: event.scriptId,
-      executionContextId: event.executionContextId,
-    };
-
     // normalize paths paths that old Electron versions can add (#1099)
     if (urlUtils.isAbsolute(event.url)) {
       event.url = urlUtils.absolutePathToFileUrl(event.url);
     }
 
-    const existing = this._sourceContainer.getScriptById(event.scriptId);
-    if (existing && this._executionContexts.has(existing.executionContextId)) {
+    // CDP can reuse both IDs on navigation before the old context finishes cleaning up.
+    const existing = this._sourceContainer.getSourceScriptById(event.scriptId);
+    if (
+      existing && this._executionContexts.get(existing.executionContextId)?.scripts.has(existing)
+    ) {
       return;
     }
 
-    if (event.url.endsWith(sourceUtils.SourceConstants.InternalExtension)) {
-      this._sourceContainer.addScriptById(sourceScript);
-      // The customer doesn't care about the internal cdp files, so skip this event
-      return;
-    }
-
-    if (event.url) {
+    const isInternal = event.url.endsWith(sourceUtils.SourceConstants.InternalExtension);
+    if (!isInternal && event.url) {
       event.url = this.target.scriptUrlToUrl(event.url);
     }
 
@@ -1675,16 +1745,22 @@ export class Thread implements IVariableStoreLocationProvider {
       });
     }
 
+    const sourceScript: ISourceScript = {
+      url: event.url,
+      hasSourceURL: !!event.hasSourceURL,
+      embedderName: event.embedderName,
+      scriptId: event.scriptId,
+      executionContextId: event.executionContextId,
+    };
+    if (isInternal) {
+      executionContext.scripts.add(sourceScript);
+      this._sourceContainer.addScriptById(sourceScript);
+      return;
+    }
+
     const createSource = async () => {
       const prevSource = this._sourceContainer.getSourceByOriginalUrl(event.url);
       if (event.hash && prevSource?.contentHash === event.hash) {
-        prevSource.addScript({
-          scriptId: event.scriptId,
-          url: event.url,
-          embedderName: event.embedderName,
-          hasSourceURL: !!event.hasSourceURL,
-          executionContextId: event.executionContextId,
-        });
         return prevSource;
       }
 
@@ -1721,7 +1797,7 @@ export class Thread implements IVariableStoreLocationProvider {
         this._lastParsedWasmScriptIds.push(event.scriptId);
       }
 
-      const source = await this._sourceContainer.addSource(
+      return this._sourceContainer.addSource(
         event,
         contentGetter,
         resolvedSourceMapUrl,
@@ -1733,21 +1809,17 @@ export class Thread implements IVariableStoreLocationProvider {
         // never matches: https://github.com/microsoft/vscode-js-debug/issues/1476
         !event.hasSourceURL && this.launchConfig.enableContentValidation ? event.hash : undefined,
       );
-
-      source.addScript({
-        scriptId: event.scriptId,
-        url: event.url,
-        embedderName: event.embedderName,
-        hasSourceURL: !!event.hasSourceURL,
-        executionContextId: event.executionContextId,
-      });
-
-      return source;
     };
 
-    const script: Script = { ...sourceScript, source: createSource() };
-    script.source.then(s => (script.resolvedSource = s));
-    executionContext.scripts.push(script);
+    const script: Script = {
+      ...sourceScript,
+      source: createSource().then(source => {
+        source.addScript(script);
+        script.resolvedSource = source;
+        return source;
+      }),
+    };
+    executionContext.scripts.add(script);
 
     this._sourceContainer.addScriptById(script);
 
@@ -1981,8 +2053,12 @@ export class Thread implements IVariableStoreLocationProvider {
   /**
    * Based on whether `pause` is true, sets or unsets an instrumentation
    * breakpoint in the runtime that is hit before sources with scripts.
-   * Returns true if the breakpoint was able to be set, which is usually
-   * (always?) `false` in Node runtimes.
+   * Returns true if the breakpoint was able to be set.
+   *
+   * Note that setting it doesn't mean it'll be hit for every script. Recent
+   * Node.js versions accept the breakpoint but only pause for ES modules,
+   * `vm` scripts and `eval`, not CommonJS modules. Electron's Node.js does
+   * pause for CommonJS modules, but also on every `vm.compileFunction` call.
    */
   public async setScriptSourceMapHandler(
     pause: boolean,
@@ -2013,7 +2089,9 @@ export class Thread implements IVariableStoreLocationProvider {
     // always happens at runtime, not in the brekapoint predictor (currently)
     if (handler) {
       const installed = Promise.all(
-        [...this._executionContexts.keys()].map(id => this._installWasmPauseHandler(id)),
+        [...this._executionContexts.values()]
+          .filter(wantsWasmPauseHandler)
+          .map(c => this._installWasmPauseHandler(c.description.id)),
       );
       await Promise.race([installed, delay(100)]);
     }

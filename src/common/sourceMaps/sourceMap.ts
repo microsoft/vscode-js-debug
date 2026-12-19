@@ -19,12 +19,29 @@ import {
 } from '@jridgewell/trace-mapping';
 import { fixDriveLetterAndSlashes } from '../pathUtils';
 import { completeUrlEscapingRoot, isDataUri } from '../urlUtils';
+import { getFullSourceEntry } from './sourceMapResolutionUtils';
 
 export interface ISourceMapMetadata {
   sourceMapUrl: string;
   cacheKey?: number | string;
   compiledPath: string;
 }
+
+/**
+ * The parts of a sourcemap needed to resolve its sources to paths on disk.
+ */
+export interface ISourceMapSources {
+  readonly metadata: Readonly<ISourceMapMetadata>;
+  readonly sourceRoot: string;
+  readonly sources: ReadonlyArray<string | null>;
+}
+
+/**
+ * Placeholder `sourceMapUrl` for an inline sourcemap whose data URI was not
+ * kept in memory. Anything that needs the map contents re-reads the URL from
+ * the compiled file.
+ */
+export const inlineSourceMapUrl = 'data:';
 
 export type NullableMappedPosition = InvalidOriginalMapping | OriginalMapping;
 export type NullableGeneratedPosition = InvalidGeneratedMapping | GeneratedMapping;
@@ -95,7 +112,7 @@ export class SourceMap {
         isDataUri(this.metadata.sourceMapUrl)
           ? this.metadata.compiledPath
           : this.metadata.sourceMapUrl,
-        this.sourceRoot + sourceUrl,
+        getFullSourceEntry(this.sourceRoot, sourceUrl),
       ),
     );
   }

@@ -26,7 +26,13 @@ export const enum StepDirection {
 
 export type ExpectedPauseReason =
   | { reason: Exclude<PausedReason, 'step'>; description?: string }
-  | { reason: 'step'; description?: string; direction: StepDirection };
+  | {
+    reason: 'step';
+    description?: string;
+    direction: StepDirection;
+    /** For step over and out, the frame the step should finish in and those below it. */
+    targetFrames?: ReadonlyArray<Cdp.Debugger.CallFrame>;
+  };
 
 export interface IPausedDetails {
   thread: Thread;

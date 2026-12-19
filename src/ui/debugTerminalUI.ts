@@ -81,6 +81,7 @@ export const launchVirtualTerminalParent = (
   launcher.onTargetListChanged(async () => {
     const trusted = await vscode.workspace.requestWorkspaceTrust();
     const newTargets = new Set<ITarget>();
+    const toStart = new Map<ITarget, number>();
     for (const target of launcher.targetList()) {
       newTargets.add(target);
 
@@ -110,16 +111,7 @@ export const launchVirtualTerminalParent = (
       }
 
       if (!target.parent()) {
-        const cwd = await getWorkingDirectory(target);
-        vscode.debug.startDebugging(cwd && vscode.workspace.getWorkspaceFolder(cwd), {
-          ...baseDebugOptions,
-          type: DebugType.Terminal,
-          name: 'Node.js Process',
-          request: 'attach',
-          delegateId,
-          cwd: cwd?.fsPath,
-          __workspaceFolder: cwd,
-        });
+        toStart.set(target, delegateId);
       }
     }
 
@@ -127,7 +119,24 @@ export const launchVirtualTerminalParent = (
       delegate.removeDelegate(target);
     }
 
+    // Publish the complete target list before yielding to another change.
     previousTargets = newTargets;
+    for (const [target, delegateId] of toStart) {
+      const cwd = await getWorkingDirectory(target);
+      if (!previousTargets.has(target)) {
+        continue;
+      }
+
+      vscode.debug.startDebugging(cwd && vscode.workspace.getWorkspaceFolder(cwd), {
+        ...baseDebugOptions,
+        type: DebugType.Terminal,
+        name: 'Node.js Process',
+        request: 'attach',
+        delegateId,
+        cwd: cwd?.fsPath,
+        __workspaceFolder: cwd,
+      });
+    }
   });
 
   // Create a 'fake' launch request to the terminal, and run it!

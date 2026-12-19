@@ -14,11 +14,11 @@ import {
   properRelative,
   properResolve,
 } from '../../common/pathUtils';
-import { SourceMap } from '../../common/sourceMaps/sourceMap';
 import {
   defaultPathMappingResolver,
   getComputedSourceRoot,
   getFullSourceEntry,
+  pathMappingWildcardIndex,
 } from '../../common/sourceMaps/sourceMapResolutionUtils';
 import { IUrlResolution } from '../../common/sourcePathResolver';
 import * as utils from '../../common/urlUtils';
@@ -51,8 +51,18 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     super(options, logger);
   }
 
+  /**
+   * Resolution also depends on the configuration of the Vue file mapper.
+   * @override
+   */
+  public override get resolutionFingerprint(): string | undefined {
+    return `${super.resolutionFingerprint}:${this.vueMapper.configFingerprint}`;
+  }
+
   /** @override */
-  private absolutePathToUrlPath(absolutePath: string): { url: string; needsWildcard: boolean } {
+  private absolutePathToUrlPath(
+    absolutePath: string,
+  ): { url: string; needsWildcard: boolean; segmentMarker?: string } {
     absolutePath = path.normalize(absolutePath);
     const { baseUrl, pathMapping } = this.options;
     const defaultMapping = ['/', pathMapping['/']] as const;
@@ -74,16 +84,33 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     }
 
     let urlPath = utils.platformPathToUrlPath(path.relative(bestMatch[1], absolutePath));
-    const urlPrefix = bestMatch[0].replace(/\/$|^\//g, '');
+    let urlPrefix = bestMatch[0].replace(/\/$|^\//g, '');
+    let segmentMarker: string | undefined;
+    const wildcard = pathMappingWildcardIndex(urlPrefix);
+    if (wildcard >= 0) {
+      // Digits survive URL decoding, regex escaping and case folding, so use an
+      // unused run of them as a placeholder for the segment in absolutePathToUrlRegexp.
+      segmentMarker = '0000000000';
+      while (`${baseUrl}${urlPrefix}${urlPath}`.includes(segmentMarker)) {
+        segmentMarker += '7';
+      }
+      const segments = urlPrefix.split('/');
+      segments[wildcard] = segmentMarker;
+      urlPrefix = segments.join('/');
+    }
     if (urlPrefix) {
       urlPath = urlPrefix + '/' + urlPath;
     }
 
     if (!baseUrl && !utils.isValidUrl(urlPath)) {
-      return { url: urlPath, needsWildcard: true };
+      return { url: urlPath, needsWildcard: true, segmentMarker };
     }
 
-    return { url: utils.completeUrlEscapingRoot(baseUrl, urlPath), needsWildcard: false };
+    return {
+      url: utils.completeUrlEscapingRoot(baseUrl, urlPath),
+      needsWildcard: false,
+      segmentMarker,
+    };
   }
 
   public async urlToAbsolutePath({ url, map }: IUrlResolution): Promise<string | undefined> {
@@ -164,7 +191,7 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     }
   }
 
-  private async sourceMapSourceToAbsolute(url: string, map: SourceMap) {
+  private async sourceMapSourceToAbsolute(url: string, map: Required<IUrlResolution>['map']) {
     if (!this.shouldResolveSourceMap(map.metadata)) {
       return undefined;
     }
@@ -198,7 +225,7 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
       );
       if (
         this.options.clientID === 'visualstudio'
-        && fullSourceEntry.startsWith('webpack:///')
+        && fullSourceEntry.startsWith('webpack://')
         && !(await this.fsUtils.exists(mappedFullSourceEntry))
         && (await this.fsUtils.exists(clientAppPath))
       ) {
@@ -211,6 +238,8 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
     if (utils.isFileUrl(url)) {
       return utils.fileUrlToAbsolutePath(url);
     }
+
+    url = utils.decodeSourceMapSource(url);
 
     if (!path.isAbsolute(url)) {
       return properResolve(
@@ -254,7 +283,10 @@ export class BrowserSourcePathResolver extends SourcePathResolverBase<IOptions> 
       endRegexEscape += wildcardHostname.length;
     }
 
-    const urlRegex = urlToRegex(url, [startRegexEscape, endRegexEscape]);
+    let urlRegex = urlToRegex(url, [startRegexEscape, endRegexEscape]);
+    if (transform.segmentMarker) {
+      urlRegex = urlRegex.replaceAll(transform.segmentMarker, '[^/?#]+');
+    }
     return transform.needsWildcard
       ? `${urlToRegex(utils.absolutePathToFileUrl(absolutePath))}|${urlRegex}`
       : urlRegex;
