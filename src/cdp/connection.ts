@@ -21,6 +21,9 @@ interface IProtocolCallback {
 
 let connectionId = 0;
 
+/** Most messages buffered for a session announced but not yet created. */
+const maxPendingSessionMessages = 1000;
+
 export const ICdpApi = Symbol('ICdpApi');
 
 export class ProtocolError extends Error {
@@ -44,6 +47,7 @@ export default class Connection {
   private _transport: ITransport;
   private _sessions: Map<string, CDPSession>;
   private _disposedSessions = new Map<string, Date>();
+  private _pendingSessions = new Map<string, CdpProtocol.Message[]>();
   private _closed: boolean;
   private _rootSession: CDPSession;
   private _onDisconnectedEmitter = new EventEmitter<void>();
@@ -101,8 +105,21 @@ export default class Connection {
       message: objectToLog,
     });
 
+    this._trackAnnouncedSession(object);
+
     const session = this._sessions.get(object.sessionId || '');
     if (!session) {
+      const pending = this._pendingSessions.get(object.sessionId);
+      if (pending) {
+        if (pending.push(object) > maxPendingSessionMessages) {
+          this._pendingSessions.delete(object.sessionId);
+          this.logger.warn(LogTag.Internal, 'Dropped messages for a session never created', {
+            sessionId: object.sessionId,
+          });
+        }
+        return;
+      }
+
       const disposedDate = this._disposedSessions.get(object.sessionId);
       if (!disposedDate) {
         throw new Error(
@@ -161,7 +178,36 @@ export default class Connection {
   public createSession(sessionId: Cdp.Target.SessionID): Cdp.Api {
     const session = new CDPSession(this, sessionId, this.logger);
     this._sessions.set(sessionId, session);
+
+    const pending = this._pendingSessions.get(sessionId);
+    if (pending) {
+      this._pendingSessions.delete(sessionId);
+      session._replay(pending);
+    }
+
     return session.cdp();
+  }
+
+  /**
+   * Chrome announces each flattened session with Target.attachedToTarget
+   * before sending anything on it, but can send events on it (for example
+   * Inspector.workerScriptLoaded) before our attachToTarget call returns and
+   * we create the session. Buffer messages for announced sessions until they
+   * are created, and forget the buffer when the session detaches unclaimed.
+   */
+  private _trackAnnouncedSession(object: { method?: string; params?: { sessionId?: string } }) {
+    const sessionId = object.params?.sessionId;
+    if (!sessionId) {
+      return;
+    }
+
+    if (object.method === 'Target.attachedToTarget') {
+      if (!this._sessions.has(sessionId) && !this._pendingSessions.has(sessionId)) {
+        this._pendingSessions.set(sessionId, []);
+      }
+    } else if (object.method === 'Target.detachedFromTarget') {
+      this._pendingSessions.delete(sessionId);
+    }
   }
 
   public disposeSession(sessionId: Cdp.Target.SessionID) {
@@ -313,6 +359,22 @@ export class CDPSession {
 
     // we know now that we have no existing queue but need to queue an item. Do so.
     this._queue.push(object);
+    if (!this.paused) {
+      this._processQueue();
+    }
+  }
+
+  /**
+   * Delivers messages that arrived before the session was created. They are
+   * queued, so they are processed on a later task, after the creator has had
+   * a chance to add listeners, and before any message arriving after them.
+   */
+  public _replay(messages: CdpProtocol.Message[]) {
+    if (!messages.length) {
+      return;
+    }
+
+    this._queue.push(...messages);
     if (!this.paused) {
       this._processQueue();
     }
