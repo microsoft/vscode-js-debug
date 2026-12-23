@@ -913,6 +913,7 @@ export class SourceContainer {
       });
 
       const fileUrl = absolutePath && utils.absolutePathToFileUrl(absolutePath);
+      const contentUrl = fileUrl || (utils.isHttpUrl(resolvedUrl) ? resolvedUrl : undefined);
       const smContent = this.sourceMapFactory.guardSourceMapFn(
         map,
         () => map.sourceContentFor(url),
@@ -952,8 +953,8 @@ export class SourceContainer {
         absolutePath,
         smContent !== null
           ? () => Promise.resolve(smContent)
-          : fileUrl
-          ? () => this.resourceProvider.fetch(fileUrl).then(r => r.body)
+          : contentUrl
+          ? () => this.resourceProvider.fetch(contentUrl).then(r => r.body)
           : () => compiled.content(),
         // Support recursive source maps if the source includes the source content.
         // This obviates the need for the `source-map-loader` in webpack for most cases.
