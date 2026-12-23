@@ -356,17 +356,28 @@ gulp.task('package:createVSIX', () =>
   }));
 
 gulp.task('l10n:bundle-download', async () => {
-  const got = await getGotInstance();
-  const opts = {};
-  const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || null;
-  if (proxy) {
-    opts.agent = {
-      https: new HttpsProxyAgent(proxy),
-    };
+  if (process.env.JS_DEBUG_SKIP_L10N_DOWNLOAD) {
+    return;
   }
 
-  const res = await got('https://github.com/microsoft/vscode-loc/archive/main.zip', opts).buffer();
+  let res;
+  if (process.env.JS_DEBUG_VSCODE_LOC_ARCHIVE) {
+    res = await fs.promises.readFile(process.env.JS_DEBUG_VSCODE_LOC_ARCHIVE);
+  } else {
+    const got = await getGotInstance();
+    const opts = {};
+    const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || null;
+    if (proxy) {
+      opts.agent = {
+        https: new HttpsProxyAgent(proxy),
+      };
+    }
+
+    res = await got('https://github.com/microsoft/vscode-loc/archive/main.zip', opts).buffer();
+  }
+
   const content = await jszip.loadAsync(res);
+  await fs.promises.mkdir(buildDir, { recursive: true });
 
   for (const fileName of Object.keys(content.files)) {
     const match = /vscode-language-pack-(.*?)\/.+ms-vscode\.js-debug.*?\.i18n\.json$/.exec(
