@@ -341,4 +341,81 @@ describe('BrowserPathResolver', () => {
       );
     });
   });
+
+  describe('Vite /@fs/ resolution (#2560)', () => {
+    const createViteResolver = (
+      overrides: Partial<IOptions> = {},
+      existsStub = stub().resolves(true),
+    ) =>
+      new BrowserSourcePathResolver(
+        testVueMapper,
+        upcastPartial<IFsUtils>({ exists: existsStub }),
+        {
+          workspaceFolder: testFixturesDir,
+          baseUrl: 'http://localhost:5180',
+          pathMapping: { '/': '/workspace/apps/web' },
+          sourceMapOverrides: {},
+          localRoot: null,
+          remoteRoot: null,
+          resolveSourceMapLocations: null,
+          clientID: undefined,
+          remoteFilePrefix: undefined,
+          ...overrides,
+        },
+        Logger.null,
+      );
+
+    it('resolves Vite /@fs/ source-mapped modules outside webRoot', async () => {
+      const resolver = createViteResolver({
+        pathMapping: { '/': 'd:\\Projects\\repro\\apps\\web' },
+      });
+
+      const resolved = await resolver.urlToAbsolutePath({
+        url: 'index.ts',
+        map: upcastPartial<SourceMap>({
+          sourceRoot: '',
+          metadata: {
+            compiledPath:
+              'http://localhost:5180/@fs/D:/Projects/repro/packages/shared/src/index.ts',
+            sourceMapUrl: 'data:application/json;base64,e30=',
+          },
+        }),
+      });
+
+      expect(resolved).to.equal(
+        fixDriveLetter('d:\\Projects\\repro\\packages\\shared\\src\\index.ts'),
+      );
+    });
+
+    it('resolves Vite /@fs/ POSIX URLs without a source map', async () => {
+      const exists = stub().resolves(true);
+      const resolver = createViteResolver({ pathMapping: { '/': '/repo/apps/web' } }, exists);
+
+      const resolved = await resolver.urlToAbsolutePath({
+        url: 'http://localhost:5180/@fs/Users/dev/repo/packages/shared/src/index.ts?t=123',
+      });
+
+      expect(resolved).to.equal('/Users/dev/repo/packages/shared/src/index.ts');
+      expect(exists.calledWith('/Users/dev/repo/packages/shared/src/index.ts')).to.be.true;
+    });
+
+    it('prefers explicit /@fs pathMapping over default /@fs/ resolution', async () => {
+      const exists = stub().resolves(true);
+      const resolver = createViteResolver(
+        {
+          pathMapping: {
+            '/': '/repo/apps/web',
+            '/@fs/Users/dev/repo': '/mapped/repo',
+          },
+        },
+        exists,
+      );
+
+      const resolved = await resolver.urlToAbsolutePath({
+        url: 'http://localhost:5180/@fs/Users/dev/repo/packages/shared/src/index.ts',
+      });
+
+      expect(resolved).to.equal('/mapped/repo/packages/shared/src/index.ts');
+    });
+  });
 });
