@@ -5,7 +5,7 @@
 import { inject, injectable } from 'inversify';
 import * as path from 'path';
 import { AnyLaunchConfiguration } from '../configuration';
-import { forceForwardSlashes } from './pathUtils';
+import { forceForwardSlashes, isParentRelativePath } from './pathUtils';
 
 export interface IExplodedGlob {
   cwd: string;
@@ -93,7 +93,7 @@ export class FileGlobList {
         } else {
           // otherwise just resolve relative to this cwd
           const rel = path.relative(cwd, path.resolve(this.rootPath, pattern));
-          if (!rel.startsWith('..')) {
+          if (!isParentRelativePath(rel)) {
             negations.push(forceForwardSlashes(rel));
           }
         }

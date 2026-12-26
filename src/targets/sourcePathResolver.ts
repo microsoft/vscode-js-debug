@@ -10,6 +10,7 @@ import {
   fixDriveLetter,
   fixDriveLetterAndSlashes,
   forceForwardSlashes,
+  isParentRelativePath,
   isWindowsPath,
   properJoin,
   properRelative,
@@ -165,7 +166,7 @@ export abstract class SourcePathResolverBase<T extends ISourcePathResolverOption
     }
 
     const relativePath = properRelative(this.options.remoteRoot, remotePath);
-    if (relativePath.startsWith('..')) {
+    if (isParentRelativePath(relativePath)) {
       return '';
     }
 

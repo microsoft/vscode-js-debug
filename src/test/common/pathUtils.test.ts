@@ -2,9 +2,36 @@
  * Copyright (C) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------*/
 import { expect } from 'chai';
-import { fixDriveLetterAndSlashes, forceForwardSlashes } from '../../common/pathUtils';
+import { join } from 'path';
+import {
+  fixDriveLetterAndSlashes,
+  forceForwardSlashes,
+  isSubdirectoryOf,
+  isSubpathOrEqualTo,
+} from '../../common/pathUtils';
 
 describe('pathUtils', () => {
+  describe('isSubdirectoryOf / isSubpathOrEqualTo', () => {
+    const root = join(__dirname, 'project');
+    const cases: [child: string[], sub: boolean, subOrEqual: boolean][] = [
+      [[], false, true],
+      [['src', 'file.js'], true, true],
+      [['..foo', 'file.js'], true, true],
+      [['..config.js'], true, true],
+      [['..'], false, false],
+      [['..', 'other', 'file.js'], false, false],
+    ];
+
+    for (const [segments, sub, subOrEqual] of cases) {
+      it(segments.join('/') || '(root)', () => {
+        const child = join(root, ...segments);
+        expect([!!isSubdirectoryOf(root, child), isSubpathOrEqualTo(root, child)]).to.deep.equal([
+          sub,
+          subOrEqual,
+        ]);
+      });
+    }
+  });
   describe('forceForwardSlashes', () => {
     it('works for c:/... cases', () => {
       expect(forceForwardSlashes('C:\\foo\\bar')).to.equal('C:/foo/bar');
