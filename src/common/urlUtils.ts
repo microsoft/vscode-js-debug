@@ -15,10 +15,14 @@ import { memoize } from './objUtils';
 import { fixDriveLetterAndSlashes, forceForwardSlashes, isUncPath } from './pathUtils';
 import { escapeRegexSpecialChars, isRegexSpecialChar } from './stringUtils';
 
-let isCaseSensitive = process.platform !== 'win32';
+let platform = process.platform;
+
+const isCaseSensitivePlatform = () => platform !== 'win32' && platform !== 'darwin';
+
+let isCaseSensitive = isCaseSensitivePlatform();
 
 export function resetCaseSensitivePaths() {
-  isCaseSensitive = process.platform !== 'win32';
+  isCaseSensitive = isCaseSensitivePlatform();
 }
 
 export function setCaseSensitivePaths(sensitive: boolean) {
@@ -511,8 +515,6 @@ export function maybeAbsolutePathToFileUrl(
   }
   return sourceUrl;
 }
-
-let platform = process.platform;
 
 export const overridePlatform = (newPlatform: NodeJS.Platform) => {
   platform = newPlatform;
