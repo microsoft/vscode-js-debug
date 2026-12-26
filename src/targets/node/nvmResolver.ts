@@ -37,6 +37,7 @@ const enum Vars {
   WindowsNvmHome = 'NVM_HOME',
   UnixNvmHome = 'NVM_DIR',
   FnmHome = 'FNM_DIR',
+  NodenvRoot = 'NODENV_ROOT',
 }
 
 @injectable()
@@ -95,6 +96,14 @@ export class NvmResolver implements INvmResolver {
       if (await this.fsUtils.exists(fnmDir)) {
         directory = await this.resolveFnm(version, fnmDir);
         versionManagers.push('fnm');
+      }
+    }
+
+    if (!directory && this.platform !== 'win32') {
+      const nodenvDir = this.env[Vars.NodenvRoot] || path.join(this.homedir, '.nodenv');
+      if (await this.fsUtils.exists(nodenvDir)) {
+        directory = await this.resolveNodenv(version, nodenvDir);
+        versionManagers.push('nodenv');
       }
     }
 
@@ -186,6 +195,14 @@ export class NvmResolver implements INvmResolver {
     return this.platform === 'win32'
       ? path.join(directory, 'installation')
       : path.join(directory, 'installation', 'bin');
+  }
+
+  private async resolveNodenv(version: string, nodenvRoot: string) {
+    const versionsDir = path.join(nodenvRoot, 'versions');
+    const directory = this.findBinFolderForVersion(versionsDir, version)
+      || this.findBinFolderForVersion(versionsDir, `v${version}`);
+
+    return directory ? path.join(directory, 'bin') : undefined;
   }
 
   private findBinFolderForVersion(
