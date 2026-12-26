@@ -171,6 +171,10 @@ export class NodeSourcePathResolver extends SourcePathResolverBase<IOptions> {
       return this.rebaseRemoteToLocal(urlUtils.fileUrlToAbsolutePath(url));
     }
 
+    if (urlUtils.isHttpUrl(fullSourceEntry)) {
+      return undefined;
+    }
+
     url = urlUtils.decodeSourceMapSource(url);
 
     if (!path.isAbsolute(url) && this.options.basePath) {
