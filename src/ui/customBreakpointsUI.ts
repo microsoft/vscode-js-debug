@@ -146,12 +146,9 @@ class BrowserOptionsDataProvider implements vscode.TreeDataProvider<BrowserOptio
         return;
       }
 
-      const toEnable = this.allBreakpoints.filter(b => b.checked).map(b => b.id);
-      if (toEnable.length > 0) {
-        session.customRequest('setCustomBreakpoints', {
-          xhr: this.xhrBreakpoints.filter(b => b.checkboxState).map(b => b.id),
-          ids: toEnable,
-        });
+      const enabled = this.getEnabledBreakpoints();
+      if (enabled.ids.length || enabled.xhr.length) {
+        session.customRequest('setCustomBreakpoints', enabled);
       }
 
       this._checkEmulationSupport(session);
@@ -263,11 +260,17 @@ class BrowserOptionsDataProvider implements vscode.TreeDataProvider<BrowserOptio
     this._onDidChangeTreeData.fire(undefined);
   }
 
+  private getEnabledBreakpoints(): Dap.SetCustomBreakpointsParams {
+    return {
+      ids: this.allBreakpoints.filter(b => b.checked).map(b => b.id),
+      xhr: this.xhrBreakpoints.filter(b => b.checked).map(b => b.match),
+    };
+  }
+
   private updateDebuggersState() {
-    const ids = this.allBreakpoints.filter(b => b.checked).map(b => b.id);
-    const xhr = this.xhrBreakpoints.filter(b => b.checked).map(b => b.id);
+    const enabled = this.getEnabledBreakpoints();
     for (const session of this._debugSessionTracker.getConcreteSessions()) {
-      session.customRequest('setCustomBreakpoints', { xhr, ids });
+      session.customRequest('setCustomBreakpoints', enabled);
     }
   }
 
