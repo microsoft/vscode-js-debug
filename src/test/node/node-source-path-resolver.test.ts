@@ -206,6 +206,21 @@ describe('node source path resolver', () => {
       ).to.equal(fixDriveLetter(join(__dirname, '[foo].ts')));
     });
 
+    it('returns undefined for remote HTTP(S) sourceRoot URLs (#1424)', async () => {
+      const r = new NodeSourcePathResolver(fsUtils, undefined, defaultOptions, Logger.null);
+
+      expect(
+        await r.urlToAbsolutePath({
+          url: 'string.ts',
+          map: {
+            sourceRoot:
+              'https://raw.githubusercontent.com/SAP/cloud-sdk-js/main/packages/util/src/',
+            metadata: { compiledPath: join(__dirname, 'string.js') },
+          } as any,
+        }),
+      ).to.be.undefined;
+    });
+
     it('loads local node internals (#823)', async () => {
       const r = new NodeSourcePathResolver(fsUtils, undefined, defaultOptions, Logger.null);
 

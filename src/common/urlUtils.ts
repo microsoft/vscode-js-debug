@@ -498,6 +498,13 @@ export function isFileUrl(candidate: string): candidate is FileUrl {
   return candidate.startsWith('file:///');
 }
 
+/**
+ * Returns whether the string is an HTTP or HTTPS URL.
+ */
+export function isHttpUrl(candidate: string): boolean {
+  return /^https?:\/\//i.test(candidate);
+}
+
 export function maybeAbsolutePathToFileUrl(
   rootPath: string | undefined,
   sourceUrl: string,
