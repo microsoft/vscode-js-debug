@@ -113,7 +113,11 @@ export class TerminalNodeLauncher extends NodeLauncherBase<ITerminalLaunchConfig
       return params;
     }
 
-    if (params.type === DebugType.Chrome && params.server && 'command' in params.server) {
+    if (
+      (params.type === DebugType.Chrome || params.type === DebugType.Edge)
+      && params.server
+      && 'command' in params.server
+    ) {
       return params.server;
     }
 
