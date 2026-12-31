@@ -632,6 +632,12 @@ export class SourceContainer {
   ): Promise<Source> {
     const absolutePath = await this.sourcePathResolver.urlToAbsolutePath({ url: event.url });
 
+    // Another script event may have registered this source while the URL was resolving.
+    const existingSource = contentHash && this._sourceByOriginalUrl.get(event.url);
+    if (existingSource && existingSource.contentHash === contentHash) {
+      return existingSource;
+    }
+
     // When remoteRoot/localRoot translates the script to a local path, resolve a relative
     // sourceMapURL against that local path. Otherwise a sourceMappingURL that navigates
     // outside remoteRoot is not translated and fails with ENOENT.
