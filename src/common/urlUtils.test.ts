@@ -9,6 +9,7 @@ import {
   completeUrlEscapingRoot,
   createTargetFilter,
   fileUrlToAbsolutePath,
+  getCaseSensitivePaths,
   getNormalizedBinaryName,
   isLoopback,
   overridePlatform,
@@ -357,6 +358,26 @@ describe('urlUtils', () => {
     } else {
       expect(getNormalizedBinaryName('/foo/bar')).to.equal('bar');
       expect(getNormalizedBinaryName('bar')).to.equal('bar');
+    }
+  });
+
+  it('treats darwin paths as case-insensitive by default (#1682)', () => {
+    try {
+      overridePlatform('darwin');
+      resetCaseSensitivePaths();
+      expect(getCaseSensitivePaths()).to.be.false;
+      expect(
+        new RegExp(urlToRegex('file:///Users/test/validStrings.mjs')).test(
+          'file:///Users/test/validstrings.mjs',
+        ),
+      ).to.be.true;
+
+      overridePlatform('linux');
+      resetCaseSensitivePaths();
+      expect(getCaseSensitivePaths()).to.be.true;
+    } finally {
+      resetPlatform();
+      resetCaseSensitivePaths();
     }
   });
 });
