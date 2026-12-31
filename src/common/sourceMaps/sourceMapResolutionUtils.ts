@@ -131,13 +131,43 @@ export const defaultPathMappingResolver: PathMappingResolver = async (
       pattern = segments.join('/');
     }
 
+    if (pattern === '/') {
+      const viteFsPath = extractViteFsPath(scriptUrlPath);
+      if (viteFsPath) {
+        return viteFsPath;
+      }
+    }
+
     if (pathMappingPatternMatchesPath(pattern, scriptUrlPath)) {
       return toClientPath(pattern, mappingRHS, scriptUrlPath);
     }
   }
 
-  return '';
+  return extractViteFsPath(scriptUrlPath) || '';
 };
+
+/**
+ * Extracts the local filesystem path from a Vite `/@fs/` URL pathname.
+ */
+export function extractViteFsPath(pathname: string): string | undefined {
+  if (!pathname.startsWith('/@fs/')) {
+    return undefined;
+  }
+
+  let rest = pathname.slice('/@fs/'.length);
+  if (!rest) {
+    return undefined;
+  }
+
+  try {
+    rest = decodeURIComponent(rest);
+  } catch {
+    // ignore malformed URI sequences
+  }
+
+  const fsPath = /^[a-zA-Z]:\//.test(rest) ? rest : '/' + rest;
+  return fixDriveLetterAndSlashes(fsPath);
+}
 
 /**
  * A path mapping resolver that resolves to the nearest folder containing
