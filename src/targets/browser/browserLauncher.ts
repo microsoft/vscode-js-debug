@@ -14,7 +14,7 @@ import { DisposableList } from '../../common/disposable';
 import { EnvironmentVars } from '../../common/environmentVars';
 import { EventEmitter } from '../../common/events';
 import { existsInjected } from '../../common/fsUtils';
-import { ILogger } from '../../common/logging';
+import { ILogger, LogTag } from '../../common/logging';
 import { delay } from '../../common/promiseUtil';
 import { ISourcePathResolver } from '../../common/sourcePathResolver';
 import {
@@ -29,8 +29,17 @@ import { ProtocolError } from '../../dap/protocolError';
 import { FS, FsPromises, IInitializeParams, StoragePath } from '../../ioc-extras';
 import { ITelemetryReporter } from '../../telemetry/telemetryReporter';
 import { ILaunchContext, ILauncher, ILaunchResult, IStopMetadata, ITarget } from '../targets';
+import { BrowserSourcePathResolver } from './browserPathResolver';
 import { BrowserTargetManager } from './browserTargetManager';
 import { BrowserTarget, BrowserTargetType } from './browserTargets';
+import { ExtensionAutoReloader } from './extensionAutoReload';
+import {
+  createExtensionTargetFilter,
+  extensionProfileDirName,
+  isExtensionProfileDirName,
+  resolveExpectedExtensionId,
+  resolveExtensionPath,
+} from './extensionId';
 import * as launcher from './launcher';
 
 export interface IDapInitializeParamsWithExtensions extends Dap.InitializeParams {
@@ -43,6 +52,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
 {
   private _connectionForTest: CdpConnection | undefined;
   private _targetManager: BrowserTargetManager | undefined;
+  private _extensionReloader: ExtensionAutoReloader | undefined;
   protected _disposables = new DisposableList();
   private _onTerminatedEmitter = new EventEmitter<IStopMetadata>();
   readonly onTerminated = this._onTerminatedEmitter.event;
@@ -62,6 +72,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
    * @inheritdoc
    */
   public dispose() {
+    this._extensionReloader?.dispose();
     this._disposables.dispose();
   }
 
@@ -88,6 +99,8 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       cleanUp,
       launchUnelevated: launchUnelevated,
       killBehavior,
+      extensionPath,
+      ephemeralUserDataDir,
     }: T,
     dap: Dap.Api,
     cancellationToken: CancellationToken,
@@ -101,6 +114,15 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     let resolvedDataDir: string | undefined;
     if (typeof userDataDir === 'string') {
       resolvedDataDir = path.resolve(userDataDir);
+    } else if (userDataDir && extensionPath) {
+      // Extension debugging gets a profile of its own rather than the shared
+      // `.profile`: concurrent sessions and different browser builds sharing
+      // one profile corrupt its storage. See extensionProfileDirName for why
+      // the name must stay short.
+      const expected = await resolveExpectedExtensionId(extensionPath, this.fs);
+      resolvedDataDir = path.resolve(
+        path.join(this.storagePath, extensionProfileDirName(extensionPath, expected?.id)),
+      );
     } else if (userDataDir) {
       resolvedDataDir = path.resolve(
         path.join(
@@ -113,8 +135,27 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     fs.mkdirSync(this.storagePath, { recursive: true });
 
     if (resolvedDataDir) {
+      if (ephemeralUserDataDir && extensionPath) {
+        await this.deleteExtensionProfile(resolvedDataDir, dap);
+      }
+
       fs.mkdirSync(resolvedDataDir, { recursive: true });
       resolvedDataDir = fs.realpathSync(resolvedDataDir);
+    }
+
+    let effectiveRuntimeArgs = runtimeArgs || [];
+    if (extensionPath) {
+      // The extension is loaded with Extensions.loadUnpacked once connected
+      // (see loadExtension), which branded Chrome 137+ still allows and which
+      // reports the ID the browser actually assigned. This switch enables the
+      // Extensions domain. The protocol documents that domain as pipe-only, but
+      // it works over --remote-debugging-port too (measured on Chrome 158,
+      // Edge 158 and Chrome for Testing 150), so it is used for both.
+      // --load-extension is deliberately not passed: branded Chrome 158
+      // ignores it even with DisableLoadExtensionCommandLineSwitch, and where
+      // it does work, loadUnpacked then re-installs the extension and restarts
+      // its worker while we attach.
+      effectiveRuntimeArgs = [...effectiveRuntimeArgs, '--enable-unsafe-extension-debugging'];
     }
 
     return await launcher.launch(
@@ -132,7 +173,7 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
         hasUserNavigation: !!(url || file),
         cwd: cwd || webRoot || undefined,
         env: EnvironmentVars.merge(EnvironmentVars.processEnv(), env),
-        args: runtimeArgs || [],
+        args: effectiveRuntimeArgs,
         userDataDir: resolvedDataDir,
         connection: port || (inspectUri ? 0 : 'pipe'), // We don't default to pipe if we are using an inspectUri
         launchUnelevated: launchUnelevated,
@@ -146,8 +187,85 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
     );
   }
 
-  protected getFilterForTarget(params: T) {
+  /**
+   * Deletes a profile the debugger created for an extension, for
+   * `ephemeralUserDataDir`. Any other directory is left alone, since it may be
+   * a real profile. Deletes by renaming first: if a previous browser instance
+   * is still shutting down and holds files in the profile, the rename fails
+   * as a whole and the profile is reused, rather than deleting part of it and
+   * leaving corrupted browser storage behind. Such locks clear within moments,
+   * so this retries briefly.
+   */
+  private async deleteExtensionProfile(profileDir: string, dap: Dap.Api) {
+    if (!isExtensionProfileDirName(path.basename(profileDir))) {
+      dap.output({
+        category: 'stderr',
+        output: l10n.t(
+          'ephemeralUserDataDir only deletes profiles the debugger creates; leaving {0} in place',
+          profileDir,
+        ) + '\n',
+      });
+      return;
+    }
+
+    const doomed = `${profileDir}-deleting`;
+    for (let attempt = 0;; attempt++) {
+      try {
+        fs.rmSync(doomed, { recursive: true, force: true });
+        if (fs.existsSync(profileDir)) {
+          fs.renameSync(profileDir, doomed);
+          fs.rmSync(doomed, { recursive: true, force: true });
+        }
+        return;
+      } catch (e) {
+        if (attempt < 6) {
+          await delay(500);
+          continue;
+        }
+
+        this.logger.warn(LogTag.RuntimeLaunch, 'Could not delete the browser profile', {
+          profileDir,
+          error: e,
+        });
+        dap.output({
+          category: 'stderr',
+          output: l10n.t(
+            'Could not delete the browser profile at {0}; launching with the existing profile',
+            profileDir,
+          ) + '\n',
+        });
+        return;
+      }
+    }
+  }
+
+  protected async getFilterForTarget(params: T, extensionId?: string) {
+    if (extensionId) {
+      return createExtensionTargetFilter(extensionId);
+    }
     return requirePageTarget(createTargetFilterForConfig(params, ['about:blank']));
+  }
+
+  /**
+   * Loads the extension under debug with Extensions.loadUnpacked, returning
+   * the ID the browser assigned. Works over the pipe and over a port.
+   */
+  private async loadExtension(extensionPath: string, cdp: CdpConnection): Promise<string> {
+    const loaded = await cdp.rootSession().Extensions.loadUnpacked({ path: extensionPath });
+    if (!loaded) {
+      throw new ProtocolError(
+        browserLaunchFailed(
+          new Error(
+            l10n.t(
+              'Could not load the extension from {0}. Check that the folder contains a valid manifest.json, and that the browser supports loading extensions over the Chrome DevTools Protocol.',
+              extensionPath,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return loaded.id;
   }
 
   /**
@@ -281,11 +399,24 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       this._onTargetListChangedEmitter.fire();
     });
 
+    const extensionId = params.extensionPath
+      ? await this.loadExtension(params.extensionPath, cdp)
+      : undefined;
+
     // Note: assuming first page is our main target breaks multiple debugging sessions
     // sharing the browser instance. This can be fixed.
-    const filter = this.getFilterForTarget(params);
+    const filter = await this.getFilterForTarget(params, extensionId);
+    const waitForTarget = this._targetManager.waitForMainTarget(filter);
+
+    // An idle extension service worker has no target to attach to, so ask the
+    // browser to start it. Done after waitForMainTarget has subscribed so we
+    // don't miss the target it creates.
+    if (extensionId) {
+      await this._targetManager.wakeExtensionServiceWorker(extensionId);
+    }
+
     const mainTarget = await timeoutPromise(
-      this._targetManager.waitForMainTarget(filter),
+      waitForTarget,
       ctx.cancellationToken,
       'Could not attach to main target',
     );
@@ -294,7 +425,60 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       throw new ProtocolError(targetPageNotFound());
     }
 
+    // Pin the ID of the extension we attached to, so source resolution only
+    // accepts that exact extension and not any other chrome-extension://
+    // origin the browser may have loaded.
+    if (extensionId) {
+      if (this.pathResolver instanceof BrowserSourcePathResolver) {
+        this.pathResolver.pinExtensionId(extensionId);
+      }
+    }
+
+    if (extensionId && params.extensionDeveloperMode) {
+      // best-effort and not needed for debugging, so not awaited
+      this._targetManager.enableExtensionDeveloperMode();
+    }
+
+    if (params.extensionPath && params.extensionAutoReload) {
+      this.startExtensionAutoReload(params, cdp, ctx);
+    }
+
     return mainTarget;
+  }
+
+  /**
+   * Reloads the extension when its files change. Extensions.loadUnpacked
+   * re-installs it from the same path (same ID), which also starts its new
+   * service worker; the debugger re-attaches through the normal
+   * target-created flow.
+   */
+  private startExtensionAutoReload(params: T, cdp: CdpConnection, ctx: ILaunchContext) {
+    const extensionPath = params.extensionPath as string;
+    const profileDir = typeof params.userDataDir === 'string'
+      ? [path.resolve(params.userDataDir)]
+      : [];
+    const rootSession = cdp.rootSession();
+    this._extensionReloader?.dispose();
+    this._extensionReloader = new ExtensionAutoReloader(
+      extensionPath,
+      profileDir,
+      async () => {
+        const result = await rootSession.Extensions.loadUnpacked({ path: extensionPath });
+        ctx.dap.output(
+          result
+            ? {
+              category: 'console',
+              output: l10n.t('Reloaded browser extension from {0}', extensionPath) + '\n',
+            }
+            : {
+              category: 'stderr',
+              output: l10n.t('Could not reload the browser extension from {0}', extensionPath)
+                + '\n',
+            },
+        );
+      },
+      this.logger,
+    );
   }
 
   /**
@@ -342,7 +526,10 @@ export abstract class BrowserLauncher<T extends AnyChromiumLaunchConfiguration>
       return { blockSessionTermination: false };
     }
 
-    await this.doLaunch(resolved, context);
+    await this.doLaunch(
+      { ...resolved, extensionPath: resolveExtensionPath(resolved) ?? null },
+      context,
+    );
     return { blockSessionTermination: true };
   }
 

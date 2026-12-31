@@ -585,6 +585,34 @@ export interface INodeAttachConfiguration extends INodeBaseConfiguration {
 }
 
 export interface IChromiumLaunchConfiguration extends IChromiumBaseConfiguration {
+  /**
+   * Path to the root directory of an unpacked browser extension to debug.
+   * When set, the debugger attaches to the extension's background service
+   * worker or page rather than a web page. Content scripts and other pages are
+   * not debugged in this mode.
+   */
+  extensionPath: string | null;
+
+  /**
+   * With `extensionPath`, reloads the extension when files in its folder
+   * change, re-attaching to its new service worker.
+   */
+  extensionAutoReload: boolean;
+
+  /**
+   * With `extensionPath`, turns on developer mode on the browser's extensions
+   * page and leaves that page open, so the extension's inspection links are
+   * available.
+   */
+  extensionDeveloperMode: boolean;
+
+  /**
+   * Deletes the browser profile before launching, so each session starts from
+   * a clean state. Only applies to profiles the debugger creates for
+   * `extensionPath`; a `userDataDir` you set is never deleted.
+   */
+  ephemeralUserDataDir: boolean;
+
   request: 'launch';
 
   /**
@@ -687,6 +715,14 @@ export interface IChromeLaunchConfiguration extends IChromiumLaunchConfiguration
 }
 
 export interface IChromiumAttachConfiguration extends IChromiumBaseConfiguration {
+  /**
+   * Path to the root directory of an unpacked browser extension to debug.
+   * When set, the debugger attaches to the extension's background service
+   * worker or page rather than a web page. Content scripts and other pages are
+   * not debugged in this mode.
+   */
+  extensionPath: string | null;
+
   request: 'attach';
 
   /**
@@ -975,6 +1011,7 @@ export const chromeAttachConfigDefaults: IChromeAttachConfiguration = {
   request: 'attach',
   address: 'localhost',
   port: 0,
+  extensionPath: null,
   disableNetworkCache: true,
   pathMapping: {},
   url: null,
@@ -1012,6 +1049,10 @@ export const chromeLaunchConfigDefaults: IChromeLaunchConfiguration = {
   profileStartup: false,
   cleanUp: 'wholeBrowser',
   killBehavior: KillBehavior.Forceful,
+  extensionPath: null,
+  extensionAutoReload: false,
+  extensionDeveloperMode: false,
+  ephemeralUserDataDir: false,
 };
 
 export const edgeLaunchConfigDefaults: IEdgeLaunchConfiguration = {
